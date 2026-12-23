@@ -1832,7 +1832,7 @@ async fn begun_send_and_burn_survive_reload_in_camel_case() {
                 const get = open.result.transaction('snapshots').objectStore('snapshots')
                     .get('{key}');
                 get.onerror = () => reject(get.error);
-                get.onsuccess = () => {{ open.result.close(); resolve(get.result); }};
+                get.onsuccess = () => {{ open.result.close(); resolve(get.result.state); }};
             }};
         }})"
     ))

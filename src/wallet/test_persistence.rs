@@ -373,15 +373,20 @@ mod backup_store {
         let recv_id = witness_receive_on(&mut a).await;
         let (b, store_b) = wallet_with_vss_backup().await;
 
-        let mut payload = store_b.payload(&b.get_keys().master_fingerprint).await;
-        payload["bdk_changeset"] = serde_json::Value::Null;
+        let payload = store_b.payload(&b.get_keys().master_fingerprint).await;
         let fingerprint = a.get_keys().master_fingerprint;
         let plain = serde_json::to_vec(&payload).unwrap();
         let blob = encode_backup_blob(&plain, &fingerprint, &store_a.key).unwrap();
         store_a.put(&fingerprint, blob).await;
 
-        let result = a.restore_from_store().await;
-        assert!(result.is_err(), "restore of a tampered store succeeded");
+        let err = a.restore_from_store().await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Error::WalletSettingMismatch { setting, .. } if setting == "master_fingerprint"
+            ),
+            "{err:?}"
+        );
         assert!(has_transfer(&a, &recv_id));
     }
 

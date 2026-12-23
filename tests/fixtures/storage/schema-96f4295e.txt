@@ -1,0 +1,111 @@
+index|idx-assettransfer-batchtransferidx|asset_transfer|CREATE INDEX "idx-assettransfer-batchtransferidx" ON "asset_transfer" ("batch_transfer_idx")
+index|idx-batchtransfer-txid|batch_transfer|CREATE INDEX "idx-batchtransfer-txid" ON "batch_transfer" ("txid")
+index|idx-bdkanchor-txid-blockheight-blockhash|bdk_anchor|CREATE UNIQUE INDEX "idx-bdkanchor-txid-blockheight-blockhash" ON "bdk_anchor" ("txid", "block_height", "block_hash")
+index|idx-bdkblock-blockheight|bdk_block|CREATE UNIQUE INDEX "idx-bdkblock-blockheight" ON "bdk_block" ("block_height")
+index|idx-bdkdescriptorlastrevealed-descriptorid|bdk_descriptor_last_revealed|CREATE UNIQUE INDEX "idx-bdkdescriptorlastrevealed-descriptorid" ON "bdk_descriptor_last_revealed" ("descriptor_id")
+index|idx-bdktx-txid|bdk_tx|CREATE UNIQUE INDEX "idx-bdktx-txid" ON "bdk_tx" ("txid")
+index|idx-bdktxout-txid-vout|bdk_txout|CREATE UNIQUE INDEX "idx-bdktxout-txid-vout" ON "bdk_txout" ("txid", "vout")
+index|idx-bdkwalletlockedoutpoint-txid-vout|bdk_wallet_locked_outpoint|CREATE UNIQUE INDEX "idx-bdkwalletlockedoutpoint-txid-vout" ON "bdk_wallet_locked_outpoint" ("txid", "vout")
+index|idx-coloring-assettransferidx-txoidx|coloring|CREATE INDEX "idx-coloring-assettransferidx-txoidx" ON "coloring" ("asset_transfer_idx", "txo_idx")
+index|idx-coloring-txoidx|coloring|CREATE INDEX "idx-coloring-txoidx" ON "coloring" ("txo_idx")
+index|idx-reservedtxo-txid-vout|reserved_txo|CREATE UNIQUE INDEX "idx-reservedtxo-txid-vout" ON "reserved_txo" ("txid", "vout")
+index|idx-rgb_assignment-contract-seal|rgb_assignment|CREATE INDEX "idx-rgb_assignment-contract-seal" ON "rgb_assignment" ("contract_id", "seal_txid", "seal_vout")
+index|idx-rgb_assignment-lookup|rgb_assignment|CREATE INDEX "idx-rgb_assignment-lookup" ON "rgb_assignment" ("contract_id", "state_type", "type_id", "seal_txid", "seal_vout")
+index|idx-rgb_assignment-seal|rgb_assignment|CREATE INDEX "idx-rgb_assignment-seal" ON "rgb_assignment" ("seal_txid", "seal_vout")
+index|idx-rgb_assignment-unique|rgb_assignment|CREATE UNIQUE INDEX "idx-rgb_assignment-unique" ON "rgb_assignment" ("contract_id", "opid", "type_id", "output_no")
+index|idx-rgb_assignment-witness-seal|rgb_assignment|CREATE INDEX "idx-rgb_assignment-witness-seal" ON "rgb_assignment" ("bundle_id", "seal_vout") WHERE "seal_txid" IS NULL
+index|idx-rgb_bundle_witness-txid|rgb_bundle_witness|CREATE INDEX "idx-rgb_bundle_witness-txid" ON "rgb_bundle_witness" ("txid")
+index|idx-rgb_bundle_witness-unique|rgb_bundle_witness|CREATE UNIQUE INDEX "idx-rgb_bundle_witness-unique" ON "rgb_bundle_witness" ("bundle_id", "txid")
+index|idx-rgb_global_state-unique|rgb_global_state|CREATE UNIQUE INDEX "idx-rgb_global_state-unique" ON "rgb_global_state" ("contract_id", "type_id", "opid", "out_index")
+index|idx-rgb_op_bundle-bundle|rgb_op_bundle|CREATE INDEX "idx-rgb_op_bundle-bundle" ON "rgb_op_bundle" ("bundle_id")
+index|idx-rgb_op_input-child_opid|rgb_op_input|CREATE INDEX "idx-rgb_op_input-child_opid" ON "rgb_op_input" ("child_opid")
+index|idx-rgb_op_input-unique|rgb_op_input|CREATE UNIQUE INDEX "idx-rgb_op_input-unique" ON "rgb_op_input" ("opid", "type_id", "output_no", "child_opid")
+index|idx-rgb_outpoint_opout-outpoint|rgb_outpoint_opout|CREATE INDEX "idx-rgb_outpoint_opout-outpoint" ON "rgb_outpoint_opout" ("txid", "vout")
+index|idx-rgb_outpoint_opout-unique|rgb_outpoint_opout|CREATE UNIQUE INDEX "idx-rgb_outpoint_opout-unique" ON "rgb_outpoint_opout" ("contract_id", "txid", "vout", "opout")
+index|idx-rgb_schema_type_lib-unique|rgb_schema_type_lib|CREATE UNIQUE INDEX "idx-rgb_schema_type_lib-unique" ON "rgb_schema_type_lib" ("schema_id", "type_lib_id")
+index|idx-rgb_secret_seal_opout-unique|rgb_secret_seal_opout|CREATE UNIQUE INDEX "idx-rgb_secret_seal_opout-unique" ON "rgb_secret_seal_opout" ("contract_id", "secret_seal", "opout")
+index|idx-rgb_witness_ord-status-height|rgb_witness_ord|CREATE INDEX "idx-rgb_witness_ord-status-height" ON "rgb_witness_ord" ("status", "height")
+index|idx-transfer-assettransferidx|transfer|CREATE INDEX "idx-transfer-assettransferidx" ON "transfer" ("asset_transfer_idx")
+index|idx-transfer-recipientid|transfer|CREATE INDEX "idx-transfer-recipientid" ON "transfer" ("recipient_id")
+index|idx-transportendpoint-transporttype-endpoint|transport_endpoint|CREATE UNIQUE INDEX "idx-transportendpoint-transporttype-endpoint" ON "transport_endpoint" ("transport_type", "endpoint")
+index|idx-tte-transferidx-transportendpointidx-kind|transfer_transport_endpoint|CREATE UNIQUE INDEX "idx-tte-transferidx-transportendpointidx-kind" ON "transfer_transport_endpoint" ("transfer_idx", "transport_endpoint_idx", "kind")
+index|idx-txo-pendingwitness|txo|CREATE INDEX "idx-txo-pendingwitness" ON "txo" ("pending_witness") WHERE "pending_witness" = TRUE
+index|idx-txo-txid-vout|txo|CREATE UNIQUE INDEX "idx-txo-txid-vout" ON "txo" ("txid", "vout")
+index|sqlite_autoindex_asset_1|asset|
+index|sqlite_autoindex_media_1|media|
+index|sqlite_autoindex_pending_witness_script_1|pending_witness_script|
+index|sqlite_autoindex_rgb_aluvm_lib_1|rgb_aluvm_lib|
+index|sqlite_autoindex_rgb_bundle_1|rgb_bundle|
+index|sqlite_autoindex_rgb_bundle_contract_1|rgb_bundle_contract|
+index|sqlite_autoindex_rgb_genesis_1|rgb_genesis|
+index|sqlite_autoindex_rgb_invalid_op_1|rgb_invalid_op|
+index|sqlite_autoindex_rgb_op_bundle_1|rgb_op_bundle|
+index|sqlite_autoindex_rgb_schema_1|rgb_schema|
+index|sqlite_autoindex_rgb_secret_seal_1|rgb_secret_seal|
+index|sqlite_autoindex_rgb_type_lib_1|rgb_type_lib|
+index|sqlite_autoindex_rgb_witness_1|rgb_witness|
+index|sqlite_autoindex_rgb_witness_ord_1|rgb_witness_ord|
+index|sqlite_autoindex_seaql_migrations_1|seaql_migrations|
+table|asset|asset|CREATE TABLE "asset" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "media_idx" integer NULL, "id" varchar NOT NULL UNIQUE, "schema" tinyint NOT NULL, "added_at" integer NOT NULL, "details" varchar NULL, "initial_supply" varchar NOT NULL, "name" varchar NOT NULL, "precision" tinyint NOT NULL, "ticker" varchar NULL, "timestamp" integer NOT NULL, "max_supply" varchar NULL, "known_circulating_supply" varchar NULL, "linked_from_contract" varchar NULL, "linked_to_contract" varchar NULL, "reject_list" json_text NULL, "bridge_location" json_text NULL, FOREIGN KEY ("media_idx") REFERENCES "media" ("idx") ON DELETE RESTRICT ON UPDATE CASCADE )
+table|asset_transfer|asset_transfer|CREATE TABLE "asset_transfer" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "user_driven" boolean NOT NULL, "batch_transfer_idx" integer NOT NULL, "asset_id" varchar NULL, "transition_type" tinyint NULL, FOREIGN KEY ("batch_transfer_idx") REFERENCES "batch_transfer" ("idx") ON DELETE CASCADE ON UPDATE CASCADE, FOREIGN KEY ("asset_id") REFERENCES "asset" ("id") ON DELETE CASCADE ON UPDATE CASCADE )
+table|backup_info|backup_info|CREATE TABLE "backup_info" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "last_backup_timestamp" varchar NOT NULL, "last_operation_timestamp" varchar NOT NULL , "last_processed_operation_idx" integer NULL)
+table|batch_transfer|batch_transfer|CREATE TABLE "batch_transfer" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "txid" varchar NULL, "status" tinyint NOT NULL, "created_at" integer NOT NULL, "updated_at" integer NOT NULL, "expiration" integer NULL, "min_confirmations" tinyint NOT NULL , "incoming" boolean NOT NULL DEFAULT TRUE, "operation_secret_key" blob(32) NULL, "broadcast_deadline" integer NULL, "retention_deadline" integer NULL)
+table|bdk_anchor|bdk_anchor|CREATE TABLE "bdk_anchor" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "txid" varchar NOT NULL, "block_height" integer NOT NULL, "block_hash" varchar NOT NULL, "confirmation_time" varchar NOT NULL, FOREIGN KEY ("txid") REFERENCES "bdk_tx" ("txid") ON DELETE CASCADE ON UPDATE RESTRICT )
+table|bdk_block|bdk_block|CREATE TABLE "bdk_block" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "block_height" integer NOT NULL, "block_hash" varchar NOT NULL )
+table|bdk_descriptor_last_revealed|bdk_descriptor_last_revealed|CREATE TABLE "bdk_descriptor_last_revealed" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "descriptor_id" varchar NOT NULL, "last_revealed" integer NOT NULL )
+table|bdk_tx|bdk_tx|CREATE TABLE "bdk_tx" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "txid" varchar NOT NULL, "raw_tx" blob(1) NULL, "first_seen" varchar NULL, "last_seen" varchar NULL, "last_evicted" varchar NULL )
+table|bdk_txout|bdk_txout|CREATE TABLE "bdk_txout" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "txid" varchar NOT NULL, "vout" integer NOT NULL, "value" varchar NOT NULL, "script" blob(1) NOT NULL )
+table|bdk_wallet|bdk_wallet|CREATE TABLE "bdk_wallet" ( "id" integer NOT NULL PRIMARY KEY CHECK ("id" = 0), "descriptor" varchar NULL, "change_descriptor" varchar NULL, "network" varchar NULL )
+table|bdk_wallet_locked_outpoint|bdk_wallet_locked_outpoint|CREATE TABLE "bdk_wallet_locked_outpoint" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "txid" varchar NOT NULL, "vout" integer NOT NULL )
+table|coloring|coloring|CREATE TABLE "coloring" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "txo_idx" integer NOT NULL, "asset_transfer_idx" integer NOT NULL, "type" tinyint NOT NULL, "assignment" json_text NOT NULL, FOREIGN KEY ("asset_transfer_idx") REFERENCES "asset_transfer" ("idx") ON DELETE RESTRICT ON UPDATE RESTRICT, FOREIGN KEY ("txo_idx") REFERENCES "txo" ("idx") ON DELETE RESTRICT ON UPDATE RESTRICT )
+table|invoice|invoice|CREATE TABLE "invoice" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "quota" integer NOT NULL, "asset_id" varchar NULL, "deadline" integer NOT NULL )
+table|media|media|CREATE TABLE "media" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "digest" varchar NOT NULL UNIQUE, "mime" varchar NOT NULL )
+table|pending_witness_script|pending_witness_script|CREATE TABLE "pending_witness_script" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "script" varchar NOT NULL UNIQUE )
+table|reserved_txo|reserved_txo|CREATE TABLE "reserved_txo" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "txid" varchar NOT NULL, "vout" integer NOT NULL, "reserved_for_vanilla" integer NULL, "reserved_for_colored" integer NULL, FOREIGN KEY ("reserved_for_vanilla") REFERENCES "wallet_transaction" ("idx") ON DELETE CASCADE ON UPDATE RESTRICT, FOREIGN KEY ("reserved_for_colored") REFERENCES "batch_transfer" ("idx") ON DELETE CASCADE ON UPDATE RESTRICT, CHECK (("reserved_for_vanilla" IS NULL AND "reserved_for_colored" IS NOT NULL) OR ("reserved_for_vanilla" IS NOT NULL AND "reserved_for_colored" IS NULL)) )
+table|rgb_aluvm_lib|rgb_aluvm_lib|CREATE TABLE "rgb_aluvm_lib" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "aluvm_lib_id" blob(1) NOT NULL UNIQUE, "aluvm_lib_blob" blob(1) NOT NULL )
+table|rgb_assignment|rgb_assignment|CREATE TABLE "rgb_assignment" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "contract_id" blob(1) NOT NULL, "state_type" varchar NOT NULL CHECK ("state_type" IN ('F', 'S', 'R')), "type_id" integer NOT NULL, "opid" blob(1) NOT NULL, "output_no" integer NOT NULL, "seal_txid" blob(1) NULL, "seal_vout" integer NOT NULL, "bundle_id" blob(1) NULL, "value_blob" blob(1) NOT NULL, CHECK ("seal_txid" IS NOT NULL OR "bundle_id" IS NOT NULL) )
+table|rgb_bundle|rgb_bundle|CREATE TABLE "rgb_bundle" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "bundle_id" blob(1) NOT NULL UNIQUE, "bundle_blob" blob(1) NOT NULL )
+table|rgb_bundle_contract|rgb_bundle_contract|CREATE TABLE "rgb_bundle_contract" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "bundle_id" blob(1) NOT NULL UNIQUE, "contract_id" blob(1) NOT NULL )
+table|rgb_bundle_witness|rgb_bundle_witness|CREATE TABLE "rgb_bundle_witness" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "bundle_id" blob(1) NOT NULL, "txid" blob(1) NOT NULL )
+table|rgb_genesis|rgb_genesis|CREATE TABLE "rgb_genesis" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "contract_id" blob(1) NOT NULL UNIQUE, "schema_id" blob(1) NOT NULL, "genesis_blob" blob(1) NOT NULL )
+table|rgb_global_state|rgb_global_state|CREATE TABLE "rgb_global_state" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "contract_id" blob(1) NOT NULL, "type_id" integer NOT NULL, "opid" blob(1) NOT NULL, "out_index" integer NOT NULL, "nonce" varchar NOT NULL, "bundle_id" blob(1) NULL, "transition_type" integer NULL, "value_blob" blob(1) NOT NULL, CHECK (("bundle_id" IS NULL) = ("transition_type" IS NULL)) )
+table|rgb_invalid_op|rgb_invalid_op|CREATE TABLE "rgb_invalid_op" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "opid" blob(1) NOT NULL UNIQUE )
+table|rgb_op_bundle|rgb_op_bundle|CREATE TABLE "rgb_op_bundle" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "opid" blob(1) NOT NULL UNIQUE, "bundle_id" blob(1) NOT NULL )
+table|rgb_op_input|rgb_op_input|CREATE TABLE "rgb_op_input" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "opid" blob(1) NOT NULL, "type_id" integer NOT NULL, "output_no" integer NOT NULL, "child_opid" blob(1) NOT NULL, "child_bundle_id" blob(1) NOT NULL )
+table|rgb_outpoint_opout|rgb_outpoint_opout|CREATE TABLE "rgb_outpoint_opout" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "contract_id" blob(1) NOT NULL, "txid" blob(1) NOT NULL, "vout" integer NOT NULL, "opout" blob(1) NOT NULL )
+table|rgb_schema|rgb_schema|CREATE TABLE "rgb_schema" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "schema_id" blob(1) NOT NULL UNIQUE, "schema_blob" blob(1) NOT NULL )
+table|rgb_schema_type_lib|rgb_schema_type_lib|CREATE TABLE "rgb_schema_type_lib" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "schema_id" blob(1) NOT NULL, "type_lib_id" blob(1) NOT NULL )
+table|rgb_secret_seal|rgb_secret_seal|CREATE TABLE "rgb_secret_seal" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "secret_seal" blob(1) NOT NULL UNIQUE, "graph_seal_blob" blob(1) NOT NULL )
+table|rgb_secret_seal_opout|rgb_secret_seal_opout|CREATE TABLE "rgb_secret_seal_opout" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "contract_id" blob(1) NOT NULL, "secret_seal" blob(1) NOT NULL, "opout" blob(1) NOT NULL )
+table|rgb_type_lib|rgb_type_lib|CREATE TABLE "rgb_type_lib" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "type_lib_id" blob(1) NOT NULL UNIQUE, "type_lib_blob" blob(1) NOT NULL )
+table|rgb_witness|rgb_witness|CREATE TABLE "rgb_witness" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "txid" blob(1) NOT NULL UNIQUE, "tx_blob" blob(1) NOT NULL, "mpc_merkle_block_blob" blob(1) NOT NULL, "dbc_proof_blob" blob(1) NOT NULL, "spv_proof_blob" blob(1) NULL )
+table|rgb_witness_ord|rgb_witness_ord|CREATE TABLE "rgb_witness_ord" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "txid" blob(1) NOT NULL UNIQUE, "status" tinyint NOT NULL, "height" integer NULL, "timestamp" integer NULL, "layer1" tinyint NULL, CHECK (("status" = 0) = ("height" IS NOT NULL) AND ("status" = 0) = ("timestamp" IS NOT NULL) AND ("status" = 0) = ("layer1" IS NOT NULL)) )
+table|seaql_migrations|seaql_migrations|CREATE TABLE "seaql_migrations" ( "version" varchar NOT NULL PRIMARY KEY, "applied_at" integer NOT NULL )
+table|sqlite_sequence|sqlite_sequence|CREATE TABLE sqlite_sequence(name,seq)
+table|token|token|CREATE TABLE "token" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "asset_idx" integer NOT NULL, "index" integer NOT NULL, "ticker" varchar NULL, "name" varchar NULL, "details" varchar NULL, "embedded_media" boolean NOT NULL, "reserves" boolean NOT NULL, FOREIGN KEY ("asset_idx") REFERENCES "asset" ("idx") ON DELETE CASCADE ON UPDATE CASCADE )
+table|token_media|token_media|CREATE TABLE "token_media" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "token_idx" integer NOT NULL, "media_idx" integer NOT NULL, "attachment_id" tinyint NULL, FOREIGN KEY ("token_idx") REFERENCES "token" ("idx") ON DELETE CASCADE ON UPDATE CASCADE, FOREIGN KEY ("media_idx") REFERENCES "media" ("idx") ON DELETE RESTRICT ON UPDATE RESTRICT )
+table|transfer|transfer|CREATE TABLE "transfer" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "asset_transfer_idx" integer NOT NULL, "requested_assignment" json_text NULL, "recipient_type" json_text NULL, "recipient_id" varchar NULL, "ack" boolean NULL, "invoice_string" varchar NULL, "recipient_pubkey" blob(32) NULL, "consignment_hash" varchar NULL, "recipient_encryption" tinyint NOT NULL DEFAULT 2, "ack_signature" blob(64) NULL, "proxy_transfer_id" varchar NULL, "invoice_expiration" integer NULL, "invoice_idx" integer NULL, "receive_dir" varchar NULL, "receive_amount_policy" tinyint NULL, FOREIGN KEY ("asset_transfer_idx") REFERENCES "asset_transfer" ("idx") ON DELETE CASCADE ON UPDATE CASCADE )
+table|transfer_transport_endpoint|transfer_transport_endpoint|CREATE TABLE "transfer_transport_endpoint" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "transfer_idx" integer NOT NULL, "transport_endpoint_idx" integer NOT NULL, "used" boolean NOT NULL DEFAULT FALSE, "kind" tinyint NOT NULL DEFAULT 1, FOREIGN KEY ("transfer_idx") REFERENCES "transfer" ("idx") ON DELETE CASCADE ON UPDATE CASCADE, FOREIGN KEY ("transport_endpoint_idx") REFERENCES "transport_endpoint" ("idx") ON DELETE RESTRICT ON UPDATE RESTRICT )
+table|transport_endpoint|transport_endpoint|CREATE TABLE "transport_endpoint" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "transport_type" tinyint NOT NULL, "endpoint" varchar NOT NULL )
+table|txo|txo|CREATE TABLE "txo" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "txid" varchar NOT NULL, "vout" integer NOT NULL, "btc_amount" varchar NOT NULL, "spent" boolean NOT NULL, "exists" boolean NOT NULL, "pending_witness" boolean NOT NULL )
+table|wallet_transaction|wallet_transaction|CREATE TABLE "wallet_transaction" ( "idx" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "txid" varchar NOT NULL, "type" tinyint NOT NULL )
+version|m20230608_071249_init_db
+version|m20251017_074408_asset_update
+version|m20251105_132121_asset_update
+version|m20251215_124959_backup_info_update
+version|m20260414_134758_add_reserved_txo
+version|m20260625_121819_incoming_rework
+version|m20260727_115821_add_bdk_tables
+version|m20261019_120000_add_transfer_indexes
+version|m20261020_093003_add_pending_witness_indexes
+version|m20261020_111428_reserved_txo_colored
+version|m20261020_141856_add_rgb_storage_tables
+version|m20261020_142324_proxy_v1
+version|m20261020_142840_asset_transfer_transition
+version|m20261020_143313_asset_links
+version|m20261117_104500_asset_reject_list
+version|m20261117_160000_asset_bridge_location
+version|m20261124_120000_consignment_extension
+version|m20261125_120000_invoice_reuse
+version|m20261125_130000_transfer_recipient_id_index
+version|m20261126_120000_add_receive_amount_policy

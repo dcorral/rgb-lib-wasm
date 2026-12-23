@@ -1181,8 +1181,8 @@ impl From<psrgbt::MpcPsbtError> for InternalError {
     }
 }
 
-impl<E: std::error::Error> From<rgbstd::persistence::StockError<MemRgbStore, E>> for Error {
-    fn from(e: rgbstd::persistence::StockError<MemRgbStore, E>) -> Self {
+impl<E: std::error::Error> From<rgbstd::persistence::StockError<RgbDb, E>> for Error {
+    fn from(e: rgbstd::persistence::StockError<RgbDb, E>) -> Self {
         match e {
             rgbstd::persistence::StockError::Resolver(details) => Error::Indexer { details },
             rgbstd::persistence::StockError::WitnessUnresolved(txid, e) => Error::Indexer {
@@ -1242,9 +1242,18 @@ impl From<reqwest::Error> for Error {
     }
 }
 
+// public API: an app can use `?` on an infallible conversion
 impl From<std::convert::Infallible> for Error {
     fn from(e: std::convert::Infallible) -> Self {
         match e {}
+    }
+}
+
+impl From<sea_orm::DbErr> for Error {
+    fn from(e: sea_orm::DbErr) -> Self {
+        Error::Database {
+            details: e.to_string(),
+        }
     }
 }
 
@@ -1315,7 +1324,7 @@ mod tests {
 
     #[test]
     fn stock_errors_map_to_rgb_lib_errors() {
-        type StockErr = rgbstd::persistence::StockError<MemRgbStore, std::convert::Infallible>;
+        type StockErr = rgbstd::persistence::StockError<RgbDb, std::convert::Infallible>;
 
         let e: Error = StockErr::Resolver(s!("down")).into();
         assert_eq!(
@@ -1348,9 +1357,13 @@ mod tests {
 
     #[test]
     fn bdk_errors_map() {
-        use bdk_wallet::CreateWithPersistError;
+        use bdk_wallet::{CreateWithPersistError, LoadWithPersistError};
         use std::convert::Infallible;
 
+        // apps can use these conversions
+        let _: fn(Infallible) -> Error = Error::from;
+        let _ = |e| Error::from(LoadWithPersistError::InvalidChangeSet(e));
+        let _ = |e| Error::from(CreateWithPersistError::Descriptor(e));
         assert!(matches!(
             Error::from(CreateWithPersistError::<Infallible>::Descriptor(
                 bdk_wallet::descriptor::DescriptorError::InvalidDescriptorCharacter(0)

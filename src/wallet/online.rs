@@ -939,8 +939,8 @@ pub(crate) enum TryFailBatchTransferOutcome {
 
 /// The state a transfer's refresh changes, to restore when it fails.
 struct TransferSavepoint {
-    database: RgbLibDb,
-    stock: Option<MemRgbStore>,
+    /// Bytes of the database.
+    image: Vec<u8>,
     releases: usize,
 }
 
@@ -1324,7 +1324,7 @@ impl Indexer {
 
     pub(crate) fn populate_tx_cache(
         &self,
-        #[allow(unused)] bdk_wallet: &PersistedWallet<super::offline::BdkPersister>,
+        #[allow(unused)] bdk_wallet: &PersistedWallet<BdkPersister>,
     ) {
         match self {
             Indexer::EsploraAsync(_) => {}
@@ -1661,17 +1661,16 @@ impl Wallet {
             let runtime = self.rgb_runtime()?;
             let store = runtime.stock.as_store();
             let min_height = NonZeroU32::new(after_height).unwrap_or(NonZeroU32::MIN);
-            let Ok(mut ids) = store.witness_ords_to_refresh(min_height);
+            let mut ids = store.witness_ords_to_refresh(min_height)?;
             let forced: BTreeSet<RgbTxid> = force_witnesses.iter().copied().collect();
-            let Ok(forced) = store.witness_ords(&forced);
+            let forced = store.witness_ords(&forced)?;
             ids.extend(forced.into_keys());
             ids.into_iter()
                 .map(|id| {
-                    let Ok(tx) = store.witness_tx(id);
-                    let Ok(proof) = store.witness_spv_proof(id);
-                    (id, tx.and(proof))
+                    let tx = store.witness_tx(id)?;
+                    Ok((id, tx.and(store.witness_spv_proof(id)?)))
                 })
-                .collect()
+                .collect::<Result<_, Error>>()?
         };
         prefetch_proven(self.indexer(), self.chain_net(), candidates, None).await
     }
@@ -1823,23 +1822,22 @@ impl Wallet {
         Ok(outpoints)
     }
 
-    fn _transfer_savepoint(&self) -> TransferSavepoint {
-        TransferSavepoint {
-            database: (*self.database).clone(),
-            stock: self
-                .rgb_stock
-                .borrow()
-                .as_ref()
-                .map(|s| s.as_store().clone()),
+    fn _transfer_savepoint(&self) -> Result<TransferSavepoint, Error> {
+        Ok(TransferSavepoint {
+            image: self.database.image()?,
             releases: self.pending_releases.len(),
-        }
+        })
     }
 
-    #[allow(clippy::arc_with_non_send_sync)] // wasm32 is single-threaded; Arc matches native API
-    fn _rollback_transfer(&mut self, savepoint: TransferSavepoint) {
-        self.database = Arc::new(savepoint.database);
-        *self.rgb_stock.borrow_mut() = savepoint.stock.map(Stock::with);
+    /// Roll back after the error `e`. Fail with both errors when the rollback fails.
+    fn _rollback_transfer(&mut self, savepoint: TransferSavepoint, e: &Error) -> Result<(), Error> {
         self.pending_releases.truncate(savepoint.releases);
+        match self.database.restore(&savepoint.image) {
+            Ok(_) => Ok(()),
+            Err(r) => Err(Error::Database {
+                details: format!("{r}; {e}"),
+            }),
+        }
     }
 
     /// Clear the pending witness flag of the TXOs at `outpoints` or that pay one of `scripts`.
@@ -1873,7 +1871,7 @@ impl Wallet {
     ) -> Result<(), Error> {
         let asset_transfers = self.database.iter_asset_transfers()?;
         let transfers = self.database.iter_transfers()?;
-        if !batch_transfer.incoming(&asset_transfers, &transfers)? {
+        if !batch_transfer.incoming {
             return Ok(());
         }
         let mut outpoints = HashSet::new();
@@ -1962,9 +1960,7 @@ impl Wallet {
             let pending = batch_transfer.status.pending();
             let recently_failed = batch_transfer.status == TransferStatus::Failed
                 && batch_transfer.updated_at > failed_since;
-            if !(pending || recently_failed)
-                || !batch_transfer.incoming(&db_data.asset_transfers, &db_data.transfers)?
-            {
+            if !(pending || recently_failed) || !batch_transfer.incoming {
                 continue;
             }
             let batch_transfer_data =
@@ -2037,9 +2033,8 @@ impl Wallet {
             .del_reserved_txos_for_batch_transfer(batch_transfer.idx)?;
         let mut updated_batch_transfer: DbBatchTransferActMod = batch_transfer.clone().into();
         updated_batch_transfer.status = ActiveValue::Set(TransferStatus::Failed);
-        Ok(self
-            .database
-            .update_batch_transfer(&mut updated_batch_transfer)?)
+        self.database
+            .update_batch_transfer(&mut updated_batch_transfer)
     }
 
     /// The outputs spent within the consignment by its known transitions. The validation checks
@@ -2586,7 +2581,7 @@ impl Wallet {
             }
             return Ok(txo.idx);
         }
-        Ok(self.database.set_txo(DbTxoActMod {
+        self.database.set_txo(DbTxoActMod {
             txid: ActiveValue::Set(txid.to_string()),
             vout: ActiveValue::Set(vout),
             btc_amount: ActiveValue::Set(btc_amount.to_string()),
@@ -2594,7 +2589,7 @@ impl Wallet {
             exists: ActiveValue::Set(false),
             pending_witness: ActiveValue::Set(false),
             ..Default::default()
-        })?)
+        })
     }
 
     async fn _save_transfers(
@@ -2635,11 +2630,20 @@ impl Wallet {
             expiration: ActiveValue::Set(expiration_timestamp),
             created_at: ActiveValue::Set(created_at),
             min_confirmations: ActiveValue::Set(min_confirmations),
-            operation_secret_key: ActiveValue::Set(operation_secret_key.clone()),
-            unsigned_psbt: ActiveValue::Set(unsigned_psbt),
+            incoming: ActiveValue::Set(false),
+            operation_secret_key: ActiveValue::Set(operation_secret_key.clone().map(Into::into)),
             ..Default::default()
         };
         let batch_transfer_idx = self.database.set_batch_transfer(batch_transfer)?;
+        self.operation_details.insert(
+            txid.clone(),
+            OperationDetails {
+                unsigned_psbt,
+                burn_reason: transfer_info_map
+                    .values()
+                    .find_map(|t| t.burn_reason.map(|r| r.to_string())),
+            },
+        );
         // reserve the inputs until the TX is broadcast or the transfer fails
         self.database.set_reserved_txos(
             reserved_inputs.to_vec(),
@@ -2694,6 +2698,7 @@ impl Wallet {
                         asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                         r#type: ActiveValue::Set(ColoringType::Input),
                         assignment: ActiveValue::Set(assignment.clone()),
+                        ..Default::default()
                     };
                     self.database.set_coloring(db_coloring)?;
                 }
@@ -2704,6 +2709,7 @@ impl Wallet {
                     asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                     r#type: ActiveValue::Set(ColoringType::Change),
                     assignment: ActiveValue::Set(assignment.clone()),
+                    ..Default::default()
                 };
                 self.database.set_coloring(db_coloring)?;
             }
@@ -2722,10 +2728,8 @@ impl Wallet {
                 let transfer = DbTransferActMod {
                     asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                     requested_assignment: ActiveValue::Set(Some(requested_assignment)),
-                    incoming: ActiveValue::Set(false),
                     consignment_hash: ActiveValue::Set(consignment_hash.clone()),
                     recipient_encryption: ActiveValue::Set(Encryption::Unsupported),
-                    burn_reason: ActiveValue::Set(transfer_info.burn_reason.map(|r| r.to_string())),
                     ..Default::default()
                 };
                 self.database.set_transfer(transfer)?;
@@ -2786,6 +2790,7 @@ impl Wallet {
                         asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                         r#type: ActiveValue::Set(ColoringType::Issue),
                         assignment: ActiveValue::Set(recipient.assignment.clone()),
+                        ..Default::default()
                     };
                     self.database.set_coloring(db_coloring)?;
                     Some(RecipientTypeFull::Witness { vout: Some(vout) })
@@ -2796,7 +2801,6 @@ impl Wallet {
                 let transfer = DbTransferActMod {
                     asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                     requested_assignment: ActiveValue::Set(Some(recipient.assignment)),
-                    incoming: ActiveValue::Set(false),
                     recipient_id: ActiveValue::Set(Some(recipient.recipient_id.clone())),
                     recipient_type: ActiveValue::Set(recipient_type),
                     recipient_pubkey: ActiveValue::Set(recipient_pubkey),
@@ -2837,6 +2841,7 @@ impl Wallet {
                         asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                         r#type: ActiveValue::Set(ColoringType::Input),
                         assignment: ActiveValue::Set(assignment.clone()),
+                        ..Default::default()
                     };
                     self.database.set_coloring(db_coloring)?;
                     let db_coloring = DbColoringActMod {
@@ -2844,6 +2849,7 @@ impl Wallet {
                         asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                         r#type: ActiveValue::Set(ColoringType::Change),
                         assignment: ActiveValue::Set(assignment),
+                        ..Default::default()
                     };
                     self.database.set_coloring(db_coloring)?;
                 }
@@ -2854,16 +2860,12 @@ impl Wallet {
     }
 
     fn _get_outgoing_batch_transfer(&self, txid: &str) -> Result<Option<DbBatchTransfer>, Error> {
-        let db_data = self.database.get_db_data(false)?;
         // a send to oneself shares its txid with the receive transfers: use only the outgoing batch
-        for bt in db_data.batch_transfers {
-            if bt.txid.as_deref() == Some(txid)
-                && !bt.incoming(&db_data.asset_transfers, &db_data.transfers)?
-            {
-                return Ok(Some(bt));
-            }
-        }
-        Ok(None)
+        Ok(self
+            .database
+            .iter_batch_transfers()?
+            .into_iter()
+            .find(|bt| !bt.incoming && bt.txid.as_deref() == Some(txid)))
     }
 
     async fn _update_transfers(
@@ -3113,7 +3115,7 @@ impl Wallet {
             online
         };
         if !online_options.skip_consistency_check {
-            let cp = self.checkpoint("go_online");
+            let cp = self.checkpoint("go_online")?;
             let res = self._check_consistency().await;
             self.commit(cp, res, |_| false).await?;
         }
@@ -3164,11 +3166,10 @@ impl Wallet {
             .map(|u| u.outpoint.to_string())
             .collect();
         // a recipient can broadcast the TX of a waiting send: skip its inputs
-        let db_data = self.database.get_db_data(false)?;
         let mut waiting_txids = HashSet::new();
-        for bt in &db_data.batch_transfers {
+        for bt in &self.database.iter_batch_transfers()? {
             if bt.status == TransferStatus::WaitingCounterparty
-                && !bt.incoming(&db_data.asset_transfers, &db_data.transfers)?
+                && !bt.incoming
                 && let Some(txid) = &bt.txid
             {
                 waiting_txids.insert(txid.clone());
@@ -3504,6 +3505,7 @@ impl Wallet {
                 self.database
                     .set_pending_witness_script(DbPendingWitnessScriptActMod {
                         script: ActiveValue::Set(script.clone()),
+                        ..Default::default()
                     })?;
                 pending_witness_scripts
                     .entry(script)
@@ -3580,7 +3582,7 @@ impl Wallet {
     /// Sync one keychain with the given [`SyncOptions`] and save new colored UTXOs to the DB.
     /// Call it once per keychain to sync both.
     pub async fn sync(&mut self, online: Online, options: SyncOptions) -> Result<(), Error> {
-        let cp = self.checkpoint("sync");
+        let cp = self.checkpoint("sync")?;
         let res = self._sync(online, options).await;
         self.commit(cp, res, |_| false).await
     }
@@ -3713,6 +3715,7 @@ impl Wallet {
                 .set_wallet_transaction(DbWalletTransactionActMod {
                     txid: ActiveValue::Set(txid),
                     r#type: ActiveValue::Set(r#type),
+                    ..Default::default()
                 })?,
         };
         // An input that another operation reserved keeps that reservation.
@@ -3796,7 +3799,7 @@ impl Wallet {
         fee_rate: u64,
         skip_sync: bool,
     ) -> Result<u8, Error> {
-        let cp = self.checkpoint("create_utxos");
+        let cp = self.checkpoint("create_utxos")?;
         let on_drop = self.rollback_on_drop(cp);
         let res = self
             ._create_utxos(online, up_to, exact, num, size, fee_rate, skip_sync)
@@ -3858,7 +3861,7 @@ impl Wallet {
         skip_sync: bool,
         dry_run: bool,
     ) -> Result<String, Error> {
-        let cp = self.checkpoint("create_utxos_begin");
+        let cp = self.checkpoint("create_utxos_begin")?;
         let res = self
             ._create_utxos_begin(
                 online, up_to, exact, num, size, fee_rate, skip_sync, dry_run,
@@ -4029,7 +4032,7 @@ impl Wallet {
         online: Online,
         signed_psbt: String,
     ) -> Result<u8, Error> {
-        let cp = self.checkpoint("create_utxos_end");
+        let cp = self.checkpoint("create_utxos_end")?;
         let res = self._create_utxos_end(online, signed_psbt).await;
         self.commit(cp, res, |_| false).await
     }
@@ -6377,7 +6380,7 @@ impl Wallet {
                         "Discovered transfer {transfer_id} to invoice {}", invoice.idx
                     );
                     let assign_first = first_free;
-                    let savepoint = self._transfer_savepoint();
+                    let savepoint = self._transfer_savepoint()?;
                     // A later refresh discovers a transfer that cannot be saved.
                     let saved = match self.check_discovered_transfer(
                         &first,
@@ -6394,7 +6397,6 @@ impl Wallet {
                                 updated_tte.used = ActiveValue::Set(true);
                                 self.database
                                     .update_transfer_transport_endpoint(&mut updated_tte)
-                                    .map_err(Error::from)
                                     .map(|_| first.clone())
                             } else {
                                 self.add_invoice_transfer(
@@ -6456,7 +6458,7 @@ impl Wallet {
                                 self.logger,
                                 "Failed to save discovered transfer {transfer_id}: {e}"
                             );
-                            self._rollback_transfer(savepoint);
+                            self._rollback_transfer(savepoint, &e)?;
                         }
                     }
                 }
@@ -6477,6 +6479,7 @@ impl Wallet {
         transfer_id: &str,
     ) -> Result<DbTransfer, Error> {
         let batch_transfer_idx = self.database.set_batch_transfer(DbBatchTransferActMod {
+            incoming: ActiveValue::Set(true),
             status: ActiveValue::Set(TransferStatus::WaitingCounterparty),
             expiration: ActiveValue::Set(first_batch.expiration),
             created_at: ActiveValue::Set(now().unix_timestamp()),
@@ -6513,7 +6516,6 @@ impl Wallet {
             asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
             requested_assignment: ActiveValue::Set(first.requested_assignment.clone()),
             receive_amount_policy: ActiveValue::Set(first.receive_amount_policy),
-            incoming: ActiveValue::Set(true),
             recipient_id: ActiveValue::Set(Some(recipient_id.clone())),
             recipient_type: ActiveValue::Set(Some(recipient_type)),
             invoice_string: ActiveValue::Set(first.invoice_string.clone()),
@@ -6633,11 +6635,11 @@ impl Wallet {
         let batch_transfers = self.database.iter_batch_transfers()?;
         let mut received = vec![];
         for t in self.database.iter_transfers()? {
-            if !t.incoming || Some(t.idx) == except || t.recipient_id != transfer.recipient_id {
+            if Some(t.idx) == except || t.recipient_id != transfer.recipient_id {
                 continue;
             }
             let (_, batch) = t.related_transfers(&asset_transfers, &batch_transfers)?;
-            if !batch.failed() {
+            if batch.incoming && !batch.failed() {
                 received.push((batch.txid, t.recipient_type));
             }
         }
@@ -7417,6 +7419,7 @@ impl Wallet {
                 asset_transfer_idx: ActiveValue::Set(asset_transfer.idx),
                 r#type: ActiveValue::Set(ColoringType::Receive),
                 assignment: ActiveValue::Set(assignment),
+                ..Default::default()
             };
             self.database.set_coloring(db_coloring)?;
         }
@@ -7501,6 +7504,7 @@ impl Wallet {
             .operation_secret_key
             .clone()
             .unwrap_or_default()
+            .0
             .try_into()
             .map_err(|_| Error::Internal {
                 details: s!("invalid operation secret key"),
@@ -7645,7 +7649,7 @@ impl Wallet {
             "Providing out-of-band ACK for recipient {recipient_id}..."
         );
         self.check_online(online)?;
-        let cp = self.checkpoint("provide_out_of_band_ack");
+        let cp = self.checkpoint("provide_out_of_band_ack")?;
         let res = crate::abort::end(async {
             let res = self._provide_out_of_band_ack(recipient_id).await?;
             self.update_backup_info(false)?;
@@ -7675,7 +7679,7 @@ impl Wallet {
             found = true;
             let (_, batch_transfer) =
                 transfer.related_transfers(&db_data.asset_transfers, &db_data.batch_transfers)?;
-            if transfer.incoming {
+            if batch_transfer.incoming {
                 continue;
             }
             outgoing = true;
@@ -7879,9 +7883,8 @@ impl Wallet {
         self.keep_only_consignments(txid);
         let mut updated_batch_transfer: DbBatchTransferActMod = batch_transfer.clone().into();
         updated_batch_transfer.status = ActiveValue::Set(TransferStatus::WaitingConfirmations);
-        Ok(self
-            .database
-            .update_batch_transfer(&mut updated_batch_transfer)?)
+        self.database
+            .update_batch_transfer(&mut updated_batch_transfer)
     }
 
     /// Settle an outgoing batch transfer whose sender proxy can no longer be relied upon to tell
@@ -8396,7 +8399,7 @@ impl Wallet {
         skip_sync: bool,
     ) -> Result<Option<DbBatchTransfer>, Error> {
         debug!(self.logger, "Refreshing transfer: {:?}", transfer);
-        let incoming = transfer.incoming(&db_data.asset_transfers, &db_data.transfers)?;
+        let incoming = transfer.incoming;
         if !filter.is_empty() {
             let requested = RefreshFilter {
                 status: RefreshTransferStatus::try_from(transfer.status).expect("pending status"),
@@ -8449,14 +8452,13 @@ impl Wallet {
         consignment: RgbTransfer,
         offchain_txid: String,
     ) -> Result<(), Error> {
-        let cp = self.shared_checkpoint("save_new_asset");
+        let cp = self.shared_checkpoint("save_new_asset")?;
         let res = self
             ._save_new_asset(online, consignment, &offchain_txid)
             .await
             .and_then(|()| fault_point("save_new_asset"));
-        if res.is_err() {
-            self.rollback_shared(cp);
-            return res;
+        if let Err(e) = res {
+            return Err(self.rollback_shared(cp, e));
         }
         self.flush().await
     }
@@ -8557,7 +8559,7 @@ impl Wallet {
         self._check_reject_list(&valid_consignment, asset_schema, &received)
             .await?;
 
-        let cp = self.shared_checkpoint("accept_transfer_consignment");
+        let cp = self.shared_checkpoint("accept_transfer_consignment")?;
         let stored = (|| {
             let resolver = OffchainResolverWasm {
                 witness_id: Some(witness_id),
@@ -8579,14 +8581,11 @@ impl Wallet {
         })();
         let media_digests = match stored {
             Ok(m) => m,
-            Err(e) => {
-                self.rollback_shared(cp);
-                return Err(e);
-            }
+            Err(e) => return Err(self.rollback_shared(cp, e)),
         };
         self.flush()
             .await
-            .inspect_err(|_| self.rollback_shared(cp))?;
+            .map_err(|e| self.rollback_shared(cp, e))?;
         info!(self.logger, "Accept transfer completed");
         Ok((consignment, received.into_values().collect(), media_digests))
     }
@@ -8608,7 +8607,7 @@ impl Wallet {
         } else {
             info!(self.logger, "Refreshing assets...");
         }
-        let cp = self.checkpoint("refresh");
+        let cp = self.checkpoint("refresh")?;
         let res = self._refresh(asset_id, filter, skip_sync).await;
         // an aborted refresh keeps what its writes did
         self.commit(cp, res, |e| *e == Error::Aborted && crate::abort::wrote())
@@ -8646,7 +8645,7 @@ impl Wallet {
     ) -> Result<RefreshResult, Error> {
         info!(self.logger, "Providing out-of-band consignment...");
         self.check_online(online)?;
-        let cp = self.checkpoint("provide_out_of_band_consignment");
+        let cp = self.checkpoint("provide_out_of_band_consignment")?;
         let writes = crate::abort::writes();
         let res = self
             ._provide_out_of_band_consignment(consignment, media)
@@ -8682,7 +8681,7 @@ impl Wallet {
         let mut matches = vec![];
         for batch_transfer in &db_data.batch_transfers {
             if batch_transfer.status != TransferStatus::WaitingCounterparty
-                || !batch_transfer.incoming(&db_data.asset_transfers, &db_data.transfers)?
+                || !batch_transfer.incoming
             {
                 continue;
             }
@@ -8791,7 +8790,7 @@ impl Wallet {
         for transfer in db_data.batch_transfers.clone().into_iter() {
             let mut failure = None;
             let mut updated_status = None;
-            let savepoint = self._transfer_savepoint();
+            let savepoint = self._transfer_savepoint()?;
             let writes = crate::abort::writes();
             let res = self
                 ._refresh_transfer_async(&transfer, &mut db_data, &filter, skip_sync)
@@ -8805,7 +8804,7 @@ impl Wallet {
             match res {
                 Ok(Some(updated_transfer)) => updated_status = Some(updated_transfer.status),
                 Err(e) => {
-                    self._rollback_transfer(savepoint);
+                    self._rollback_transfer(savepoint, &e)?;
                     failure = Some(e);
                 }
                 _ => {}
@@ -8866,7 +8865,7 @@ impl Wallet {
             // no sender proxy: nothing to clean
             return Ok(CleanAckOutcome::Revoked);
         };
-        let seed: [u8; 32] = seed.clone().try_into().map_err(|_| Error::Internal {
+        let seed: [u8; 32] = seed.0.clone().try_into().map_err(|_| Error::Internal {
             details: s!("invalid operation secret key"),
         })?;
         let sk = ed25519_from_seed(&seed);
@@ -8889,7 +8888,7 @@ impl Wallet {
         db_data: &mut DbData,
         revoke_released: bool,
     ) -> Result<TryFailBatchTransferOutcome, Error> {
-        let incoming = batch_transfer.incoming(&db_data.asset_transfers, &db_data.transfers)?;
+        let incoming = batch_transfer.incoming;
         // an outgoing transfer is expired once its expiration has passed on the sender proxy's
         // clock too, as the proxy may release its TX until then
         let expired = if incoming {
@@ -8897,7 +8896,7 @@ impl Wallet {
         } else {
             expired_beyond_skew_margin(batch_transfer)
         };
-        let savepoint = self._transfer_savepoint();
+        let savepoint = self._transfer_savepoint()?;
         let refreshed = self
             ._refresh_transfer_async(batch_transfer, db_data, &[], true)
             .await;
@@ -8913,12 +8912,12 @@ impl Wallet {
             // the sender proxy lost the operation or serves an invalid ACK signature: the
             // refresh fails the transfer itself once its broadcast deadline has passed, until
             // then the signed TX may still be broadcast by a recipient, so the fail is denied
-            Err(Error::OperationNotFound) | Err(Error::InvalidContentSignature) if !incoming => {
+            Err(e @ (Error::OperationNotFound | Error::InvalidContentSignature)) if !incoming => {
                 info!(
                     self.logger,
                     "Sender proxy cannot be relied upon, fail denied until the broadcast deadline"
                 );
-                self._rollback_transfer(savepoint);
+                self._rollback_transfer(savepoint, &e)?;
                 return Ok(TryFailBatchTransferOutcome::Denied);
             }
             // a transfer that keeps failing to refresh would otherwise never be failed; once
@@ -8931,17 +8930,17 @@ impl Wallet {
                 );
                 // an outgoing transfer keeps the ACKs the refresh stored
                 if incoming {
-                    self._rollback_transfer(savepoint);
+                    self._rollback_transfer(savepoint, &e)?;
                 }
                 Ok(None)
             }
             // a failed receive lookup is no transfer, as in rgb-lib
             Err(e) if incoming && proxy_lookup_failed(&e) => {
-                self._rollback_transfer(savepoint);
+                self._rollback_transfer(savepoint, &e)?;
                 Ok(None)
             }
             Err(e) => {
-                self._rollback_transfer(savepoint);
+                self._rollback_transfer(savepoint, &e)?;
                 Err(e)
             }
             Ok(v) => Ok(v),
@@ -9083,7 +9082,7 @@ impl Wallet {
             "Failing batch transfer with idx {:?}...", batch_transfer_idx
         );
         self.check_online(online)?;
-        let cp = self.checkpoint("fail_transfers");
+        let cp = self.checkpoint("fail_transfers")?;
         let res = self
             ._fail_transfers(batch_transfer_idx, no_asset_only, skip_sync)
             .await;
@@ -9122,7 +9121,7 @@ impl Wallet {
             // a mint expires by its lock, not by a timestamp: a sent one can be failed once its
             // lock has expired, the refresh fails a received one
             if self._is_mint(batch_transfer, &db_data)? {
-                if !batch_transfer.incoming(&db_data.asset_transfers, &db_data.transfers)?
+                if !batch_transfer.incoming
                     && !no_asset_only
                     && self._fail_expired_mint(batch_transfer).await?
                 {
@@ -9173,7 +9172,7 @@ impl Wallet {
                 if !t.is_fallible() {
                     continue;
                 }
-                let incoming = t.incoming(&db_data.asset_transfers, &db_data.transfers)?;
+                let incoming = t.incoming;
                 if self._is_mint(&t, &db_data)? {
                     if !incoming {
                         sent_mints.push(t);
@@ -9423,7 +9422,7 @@ impl Wallet {
         expiration_timestamp: u64,
         sender_transport_endpoint: Option<String>,
     ) -> Result<OperationResult, Error> {
-        let cp = self.checkpoint("send");
+        let cp = self.checkpoint("send")?;
         let mut on_drop = self.rollback_on_drop(cp);
         let res = self
             ._send(
@@ -9539,7 +9538,7 @@ impl Wallet {
         lock_time: Option<u32>,
         dry_run: bool,
     ) -> Result<SendBeginResult, Error> {
-        let cp = self.checkpoint("send_begin");
+        let cp = self.checkpoint("send_begin")?;
         let res = self
             ._send_begin(
                 online,
@@ -10121,7 +10120,7 @@ impl Wallet {
         online: Online,
         signed_psbt: String,
     ) -> Result<OperationResult, Error> {
-        let cp = self.checkpoint("send_end");
+        let cp = self.checkpoint("send_end")?;
         let mut data_txid = None;
         let res = self
             ._send_end(online, signed_psbt, &mut data_txid, true)
@@ -10579,7 +10578,7 @@ impl Wallet {
         fee_rate: u64,
         skip_sync: bool,
     ) -> Result<String, Error> {
-        let cp = self.checkpoint("send_btc");
+        let cp = self.checkpoint("send_btc")?;
         let on_drop = self.rollback_on_drop(cp);
         let res = self
             ._send_btc(online, address, amount, fee_rate, skip_sync)
@@ -10623,7 +10622,7 @@ impl Wallet {
         skip_sync: bool,
         dry_run: bool,
     ) -> Result<String, Error> {
-        let cp = self.checkpoint("send_btc_begin");
+        let cp = self.checkpoint("send_btc_begin")?;
         let res = self
             ._send_btc_begin(online, address, amount, fee_rate, skip_sync, dry_run)
             .await;
@@ -10697,7 +10696,7 @@ impl Wallet {
         online: Online,
         signed_psbt: String,
     ) -> Result<String, Error> {
-        let cp = self.checkpoint("send_btc_end");
+        let cp = self.checkpoint("send_btc_end")?;
         let res = self._send_btc_end(online, signed_psbt).await;
         self.commit(cp, res, |_| false).await
     }
@@ -10749,7 +10748,7 @@ impl Wallet {
         address: String,
         fee_rate: u64,
     ) -> Result<String, Error> {
-        let cp = self.checkpoint("drain_to");
+        let cp = self.checkpoint("drain_to")?;
         let on_drop = self.rollback_on_drop(cp);
         let res = self._drain_to(online, address, fee_rate).await;
         let cp = on_drop.disarm();
@@ -10789,7 +10788,7 @@ impl Wallet {
         fee_rate: u64,
         dry_run: bool,
     ) -> Result<String, Error> {
-        let cp = self.checkpoint("drain_to_begin");
+        let cp = self.checkpoint("drain_to_begin")?;
         let res = self
             ._drain_to_begin(online, address, fee_rate, dry_run)
             .await;
@@ -10851,7 +10850,7 @@ impl Wallet {
         online: Online,
         signed_psbt: String,
     ) -> Result<String, Error> {
-        let cp = self.checkpoint("drain_to_end");
+        let cp = self.checkpoint("drain_to_end")?;
         let res = self._drain_to_end(online, signed_psbt).await;
         self.commit(cp, res, |_| false).await
     }
@@ -10886,7 +10885,7 @@ impl Wallet {
         fee_rate: u64,
         min_confirmations: u8,
     ) -> Result<OperationResult, Error> {
-        let cp = self.checkpoint("inflate");
+        let cp = self.checkpoint("inflate")?;
         let mut on_drop = self.rollback_on_drop(cp);
         let res = self
             ._inflate(
@@ -10953,7 +10952,7 @@ impl Wallet {
         min_confirmations: u8,
         dry_run: bool,
     ) -> Result<InflateBeginResult, Error> {
-        let cp = self.checkpoint("inflate_begin");
+        let cp = self.checkpoint("inflate_begin")?;
         let res = self
             ._inflate_begin(
                 online,
@@ -11120,7 +11119,7 @@ impl Wallet {
         online: Online,
         signed_psbt: String,
     ) -> Result<OperationResult, Error> {
-        let cp = self.checkpoint("inflate_end");
+        let cp = self.checkpoint("inflate_end")?;
         let res = self._inflate_end(online, signed_psbt).await;
         self.commit(cp, res, |_| false).await
     }
@@ -11226,7 +11225,7 @@ impl Wallet {
         fee_rate: u64,
         min_confirmations: u8,
     ) -> Result<OperationResult, Error> {
-        let cp = self.checkpoint("burn");
+        let cp = self.checkpoint("burn")?;
         let mut on_drop = self.rollback_on_drop(cp);
         let res = self
             ._burn(
@@ -11302,7 +11301,7 @@ impl Wallet {
         min_confirmations: u8,
         dry_run: bool,
     ) -> Result<BurnBeginResult, Error> {
-        let cp = self.checkpoint("burn_begin");
+        let cp = self.checkpoint("burn_begin")?;
         let res = self
             ._burn_begin(
                 online,
@@ -11390,7 +11389,7 @@ impl Wallet {
         online: Online,
         signed_psbt: String,
     ) -> Result<OperationResult, Error> {
-        let cp = self.checkpoint("burn_end");
+        let cp = self.checkpoint("burn_end")?;
         let res = self._burn_end(online, signed_psbt).await;
         self.commit(cp, res, |_| false).await
     }
@@ -11596,7 +11595,7 @@ impl Wallet {
         min_confirmations: u8,
         skip_contract_checks: bool,
     ) -> Result<OperationResult, Error> {
-        let cp = self.checkpoint("link");
+        let cp = self.checkpoint("link")?;
         let mut on_drop = self.rollback_on_drop(cp);
         let res = self
             ._link(
@@ -11679,7 +11678,7 @@ impl Wallet {
         skip_contract_checks: bool,
         dry_run: bool,
     ) -> Result<LinkBeginResult, Error> {
-        let cp = self.checkpoint("link_begin");
+        let cp = self.checkpoint("link_begin")?;
         let res = self
             ._link_begin(
                 online,
@@ -11779,7 +11778,7 @@ impl Wallet {
         online: Online,
         signed_psbt: String,
     ) -> Result<OperationResult, Error> {
-        let cp = self.checkpoint("link_end");
+        let cp = self.checkpoint("link_end")?;
         let res = self._link_end(online, signed_psbt).await;
         self.commit(cp, res, |_| false).await
     }
@@ -11975,7 +11974,7 @@ impl Wallet {
     /// Whether the batch transfer is a mint: a sent one before `mint_end`, or a received one
     /// that the wallet has checked. `fail_transfers` never fails a mint because of its expiration.
     fn _is_mint(&self, batch_transfer: &DbBatchTransfer, db_data: &DbData) -> Result<bool, Error> {
-        if !batch_transfer.incoming(&db_data.asset_transfers, &db_data.transfers)? {
+        if !batch_transfer.incoming {
             return Ok(Self::_is_pending_mint(batch_transfer, db_data));
         }
         let (_, transfer) = self.database.get_incoming_transfer(
@@ -12014,7 +12013,7 @@ impl Wallet {
         min_confirmations: u8,
         sender_transport_endpoint: String,
     ) -> Result<MintBeginResult, Error> {
-        let cp = self.checkpoint("mint_begin");
+        let cp = self.checkpoint("mint_begin")?;
         let res = self
             ._mint_begin(
                 online,
@@ -12266,7 +12265,7 @@ impl Wallet {
         online: Online,
         signed_psbt: String,
     ) -> Result<OperationResult, Error> {
-        let cp = self.checkpoint("mint_end");
+        let cp = self.checkpoint("mint_end")?;
         let res = self._mint_end(online, signed_psbt).await;
         self.commit(cp, res, |e| matches!(e, Error::MintLockExpired { .. }))
             .await
@@ -12480,7 +12479,7 @@ impl Wallet {
 
         if !skip_sync {
             self.check_online(online)?;
-            let cp = self.checkpoint("list_unspents_vanilla");
+            let cp = self.checkpoint("list_unspents_vanilla")?;
             let res = self.fast_sync(false).await;
             self.commit(cp, res, |_| false).await?;
         }
@@ -12675,7 +12674,7 @@ mod go_online_tests {
 
     #[test]
     fn go_online_checks_db_assets_in_stock() {
-        use crate::database::memory_db::{ActiveValue, DbAssetActMod};
+        use crate::database::{ActiveValue, DbAssetActMod};
 
         let mut wallet = make_test_wallet();
         wallet
@@ -12683,7 +12682,7 @@ mod go_online_tests {
             .set_asset(DbAssetActMod {
                 id: ActiveValue::Set(ContractId::copy_from_slice([9; 32]).unwrap().to_string()),
                 schema: ActiveValue::Set(AssetSchema::Nia),
-                ..Default::default()
+                ..crate::wallet::offline::test_wallet::asset_row("")
             })
             .unwrap();
         // the regtest genesis hash, so the network check passes
@@ -12707,7 +12706,7 @@ mod go_online_tests {
 
     #[test]
     fn go_online_detects_missing_media() {
-        use crate::database::memory_db::{ActiveValue, DbMediaActMod};
+        use crate::database::{ActiveValue, DbMediaActMod};
 
         let mut wallet = make_test_wallet();
         let digest = hex::encode(sha256_digest(b"media"));
@@ -13065,7 +13064,7 @@ pub(crate) mod send_end_tests {
     use crate::wallet::offline::export_contract_tests::asset_colorings;
     use crate::wallet::offline::test_wallet::{
         add_fake_txos, assert_no_partial_change, make_test_wallet, pending_mint_locks,
-        sign_own_inputs, sign_tx, state, state_but_bdk,
+        seed_asset_row, sign_own_inputs, sign_tx, state, state_but_bdk,
     };
     use crate::wallet::rust_only::{AssetColoringInfo, ColoringInfo};
     use std::{
@@ -13232,6 +13231,8 @@ pub(crate) mod send_end_tests {
         let batch_idx = wallet
             .database
             .set_batch_transfer(DbBatchTransferActMod {
+                created_at: ActiveValue::Set(1),
+                incoming: ActiveValue::Set(incoming),
                 txid: ActiveValue::Set(Some(txid.to_string())),
                 status: ActiveValue::Set(status),
                 expiration: ActiveValue::Set(expiration),
@@ -13239,6 +13240,7 @@ pub(crate) mod send_end_tests {
                 ..Default::default()
             })
             .unwrap();
+        seed_asset_row(wallet, "asset");
         let asset_transfer_idx = wallet
             .database
             .set_asset_transfer(DbAssetTransferActMod {
@@ -13255,7 +13257,6 @@ pub(crate) mod send_end_tests {
             .database
             .set_transfer(DbTransferActMod {
                 asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
-                incoming: ActiveValue::Set(incoming),
                 recipient_id: ActiveValue::Set(Some(s!("recipient"))),
                 ..Default::default()
             })
@@ -13277,7 +13278,7 @@ pub(crate) mod send_end_tests {
             operation_secret_key: None,
             broadcast_deadline: None,
             retention_deadline: None,
-            unsigned_psbt: None,
+            incoming: false,
         };
         assert_eq!(wallet.tx_inputs_spent_elsewhere(&batch), Ok(false));
     }
@@ -13327,6 +13328,9 @@ pub(crate) mod send_end_tests {
         info: &InfoBatchTransfer,
         inputs: &[Outpoint],
     ) -> i32 {
+        for id in map.keys().chain(info.extra_allocations.keys()) {
+            seed_asset_row(wallet, id);
+        }
         let info = info.clone();
         block_on(wallet._save_transfers(
             txid.to_string(),
@@ -13366,7 +13370,7 @@ pub(crate) mod send_end_tests {
             .find(|bt| bt.idx == batch_idx)
             .unwrap()
             .into();
-        batch.operation_secret_key = ActiveValue::Set(Some(OPERATION_SEED.to_vec()));
+        batch.operation_secret_key = ActiveValue::Set(Some(OPERATION_SEED.to_vec().into()));
         batch.broadcast_deadline = ActiveValue::Set(broadcast_deadline);
         wallet.database.update_batch_transfer(&mut batch).unwrap();
         let transfer = wallet.database.iter_transfers().unwrap().pop().unwrap();
@@ -13433,13 +13437,13 @@ pub(crate) mod send_end_tests {
             updated_at: 0,
             expiration: None,
             min_confirmations: 1,
-            operation_secret_key: Some(OPERATION_SEED.to_vec()),
+            operation_secret_key: Some(OPERATION_SEED.to_vec().into()),
             broadcast_deadline: None,
             retention_deadline: None,
-            unsigned_psbt: None,
+            incoming: false,
         };
         let act = DbBatchTransferActMod {
-            operation_secret_key: ActiveValue::Set(Some(OPERATION_SEED.to_vec())),
+            operation_secret_key: ActiveValue::Set(Some(OPERATION_SEED.to_vec().into())),
             ..Default::default()
         };
         assert!(!format!("{info:?}").contains(&key));
@@ -13627,7 +13631,7 @@ pub(crate) mod send_end_tests {
                 id: ActiveValue::Set(s!("asset")),
                 schema: ActiveValue::Set(AssetSchema::Nia),
                 media_idx: ActiveValue::Set(media_idx),
-                ..Default::default()
+                ..crate::wallet::offline::test_wallet::asset_row("")
             })
             .unwrap();
     }
@@ -13718,6 +13722,8 @@ pub(crate) mod send_end_tests {
     // rgb-lib skips only the inputs of a waiting send and checks every existing unspent DB TXO
     #[test]
     fn go_online_skips_only_inputs_of_waiting_sends() {
+        use sea_orm::ConnectionTrait as _;
+
         let url = fake_esplora(|path: &str| match path {
             "/blocks" => ("200 OK", REGTEST_GENESIS_INFO.to_vec()),
             p if p.starts_with("/scripthash/") => ("200 OK", b"[]".to_vec()),
@@ -13760,6 +13766,12 @@ pub(crate) mod send_end_tests {
             false,
             None,
         );
+        // the RGB stock does not know the seeded asset
+        wallet
+            .database
+            .connection
+            .execute_unprepared("DELETE FROM asset")
+            .unwrap();
 
         assert_eq!(
             block_on(wallet.go_online(checked.clone())),
@@ -13804,7 +13816,7 @@ pub(crate) mod send_end_tests {
         let batch_idx = seed_batch(wallet, &txid, status, true, Some(expiration));
         let mut batch = DbBatchTransferActMod {
             idx: ActiveValue::Set(batch_idx),
-            operation_secret_key: ActiveValue::Set(Some(RECIPIENT_SEED.to_vec())),
+            operation_secret_key: ActiveValue::Set(Some(RECIPIENT_SEED.to_vec().into())),
             ..Default::default()
         };
         wallet.database.update_batch_transfer(&mut batch).unwrap();
@@ -14292,9 +14304,10 @@ pub(crate) mod send_end_tests {
         let (wallet, _) = setup();
         let (psbt, txid) = dummy_psbt();
         let parsed = Psbt::from_str(&psbt).unwrap();
+        let batch = seed_batch(&wallet, "t", TransferStatus::Initiated, false, None);
         wallet
             .database
-            .set_reserved_txos(tx_inputs(&parsed.unsigned_tx), None, Some(1))
+            .set_reserved_txos(tx_inputs(&parsed.unsigned_tx), None, Some(batch))
             .unwrap();
         let before = wallet.database.iter_reserved_txos().unwrap();
         let res = wallet._record_vanilla_begin(&parsed, WalletTransactionType::Drain);
@@ -15687,11 +15700,15 @@ pub(crate) mod send_end_tests {
             let idx = wallet
                 .database
                 .set_batch_transfer(DbBatchTransferActMod {
+                    created_at: ActiveValue::Set(1),
                     txid: ActiveValue::Set(Some(txid.clone())),
                     status: ActiveValue::Set(TransferStatus::WaitingConfirmations),
+                    min_confirmations: ActiveValue::Set(1),
+                    incoming: ActiveValue::Set(false),
                     ..Default::default()
                 })
                 .unwrap();
+            seed_asset_row(&wallet, "asset");
             let asset_transfer_idx = wallet
                 .database
                 .set_asset_transfer(DbAssetTransferActMod {
@@ -16109,6 +16126,7 @@ pub(crate) mod send_end_tests {
     #[test]
     fn update_or_save_transfers_updates_outgoing_batch() {
         let (mut wallet, _) = setup();
+        seed_asset_row(&wallet, "other");
         let txid = s!("t");
         let (input_idx, input) = seed_input(&wallet);
         seed_txo(&wallet, &txid, 2);
@@ -17219,7 +17237,7 @@ pub(crate) mod send_end_tests {
         let idx = seed_batch(wallet, &"44".repeat(32), status, true, Some(expiration));
         let mut batch = DbBatchTransferActMod {
             idx: ActiveValue::Set(idx),
-            operation_secret_key: ActiveValue::Set(Some(RECIPIENT_SEED.to_vec())),
+            operation_secret_key: ActiveValue::Set(Some(RECIPIENT_SEED.to_vec().into())),
             ..Default::default()
         };
         wallet.database.update_batch_transfer(&mut batch).unwrap();
@@ -17273,7 +17291,10 @@ pub(crate) mod send_end_tests {
             .into_iter()
             .find(|bt| bt.idx == idx)
             .unwrap();
-        assert_eq!(batch.operation_secret_key, Some(RECIPIENT_SEED.to_vec()));
+        assert_eq!(
+            batch.operation_secret_key,
+            Some(RECIPIENT_SEED.to_vec().into())
+        );
         assert!(ttes_used(wallet, idx).iter().all(|used| !used));
     }
 
@@ -17724,19 +17745,19 @@ pub(crate) mod send_end_tests {
                 .collect()
         };
         wallet.release_transfer_data_on_commit(ENDPOINT, "t1", &RECIPIENT_SEED, false);
-        let savepoint = wallet._transfer_savepoint();
+        let savepoint = wallet._transfer_savepoint().unwrap();
         wallet.release_transfer_data_on_commit(ENDPOINT, "t2", &RECIPIENT_SEED, false);
-        wallet._rollback_transfer(savepoint);
+        let e = Error::Internal { details: s!("x") };
+        wallet._rollback_transfer(savepoint, &e).unwrap();
         assert_eq!(ids(&wallet), vec![s!("t1")]);
-        let cp = wallet.checkpoint("x");
+        let cp = wallet.checkpoint("x").unwrap();
         wallet.release_transfer_data_on_commit(ENDPOINT, "t3", &RECIPIENT_SEED, false);
-        let failed = Err::<(), _>(Error::Internal { details: s!("x") });
+        let failed = Err::<(), _>(e);
         let _ = wallet.commit_in_memory(cp, failed, |_| false);
         assert_eq!(ids(&wallet), vec![s!("t1")]);
         // a restore replaces the state that holds the releases
-        *wallet.rgb_stock.borrow_mut() = Some(crate::utils::MemStock::default());
         let mut invalid = wallet.snapshot().unwrap();
-        invalid.rgb_store = s!("not base64!");
+        invalid.database.truncate(100);
         assert!(wallet.restore_from_snapshot(invalid).is_err());
         assert_eq!(ids(&wallet), vec![s!("t1")]);
         let snapshot = wallet.snapshot().unwrap();
@@ -18573,7 +18594,6 @@ pub(crate) mod send_end_tests {
             .database
             .set_transfer(DbTransferActMod {
                 asset_transfer_idx: ActiveValue::Set(first.asset_transfer_idx),
-                incoming: ActiveValue::Set(false),
                 recipient_id: ActiveValue::Set(Some(s!("second"))),
                 proxy_transfer_id: ActiveValue::Set(Some(s!("second"))),
                 consignment_hash: ActiveValue::Set(Some("00".repeat(32))),
@@ -19475,7 +19495,7 @@ pub(crate) mod send_end_tests {
             );
             let mut batch = DbBatchTransferActMod {
                 idx: ActiveValue::Set(idx),
-                operation_secret_key: ActiveValue::Set(Some(RECIPIENT_SEED.to_vec())),
+                operation_secret_key: ActiveValue::Set(Some(RECIPIENT_SEED.to_vec().into())),
                 broadcast_deadline: ActiveValue::Set(stored),
                 ..Default::default()
             };
@@ -19657,7 +19677,7 @@ pub(crate) mod send_end_tests {
         );
         let mut batch = DbBatchTransferActMod {
             idx: ActiveValue::Set(idx),
-            operation_secret_key: ActiveValue::Set(Some(RECIPIENT_SEED.to_vec())),
+            operation_secret_key: ActiveValue::Set(Some(RECIPIENT_SEED.to_vec().into())),
             broadcast_deadline: ActiveValue::Set(Some(now + 1000)),
             ..Default::default()
         };
@@ -19743,7 +19763,7 @@ pub(crate) mod send_end_tests {
                 .into();
             updated.expiration = ActiveValue::Set(Some(expiration));
             updated.retention_deadline = ActiveValue::Set(Some(retention_deadline));
-            updated.operation_secret_key = ActiveValue::Set(Some(OPERATION_SEED.to_vec()));
+            updated.operation_secret_key = ActiveValue::Set(Some(OPERATION_SEED.to_vec().into()));
             wallet.database.update_batch_transfer(&mut updated).unwrap();
         };
         let check = || {
@@ -19792,7 +19812,7 @@ pub(crate) mod send_end_tests {
             .unwrap()
             .into();
         updated.retention_deadline = ActiveValue::Set(Some(now + 1000));
-        updated.operation_secret_key = ActiveValue::Set(Some(OPERATION_SEED.to_vec()));
+        updated.operation_secret_key = ActiveValue::Set(Some(OPERATION_SEED.to_vec().into()));
         wallet.database.update_batch_transfer(&mut updated).unwrap();
         let transfer = wallet.database.iter_transfers().unwrap().pop().unwrap();
         let mut updated_transfer: DbTransferActMod = transfer.clone().into();
@@ -20256,7 +20276,6 @@ pub(crate) mod send_end_tests {
             .database
             .set_transfer(DbTransferActMod {
                 asset_transfer_idx: ActiveValue::Set(first.asset_transfer_idx),
-                incoming: ActiveValue::Set(false),
                 recipient_id: ActiveValue::Set(Some(s!("second"))),
                 proxy_transfer_id: ActiveValue::Set(Some(s!("second"))),
                 consignment_hash: ActiveValue::Set(Some("00".repeat(32))),
@@ -20970,6 +20989,7 @@ pub(crate) mod send_end_tests {
             .unwrap();
         let idx = |vout| db_txo(&wallet, t, vout).unwrap().idx;
         let (receive, issue, uncolored, spent, shared) = (idx(0), idx(1), idx(2), idx(3), idx(4));
+        seed_batch(&wallet, "seed", TransferStatus::Settled, true, None);
         for (txo_idx, r#type) in [
             (receive, ColoringType::Receive),
             (issue, ColoringType::Receive),
@@ -21547,6 +21567,7 @@ pub(crate) mod send_end_tests {
                 btc_amount: ActiveValue::Set(s!("1000")),
                 spent: ActiveValue::Set(false),
                 exists: ActiveValue::Set(true),
+                pending_witness: ActiveValue::Set(false),
                 ..Default::default()
             })
             .unwrap()
@@ -21558,6 +21579,8 @@ pub(crate) mod send_end_tests {
         };
         let batch = |status| {
             db.set_batch_transfer(DbBatchTransferActMod {
+                created_at: ActiveValue::Set(1),
+                incoming: ActiveValue::Set(true),
                 status: ActiveValue::Set(status),
                 min_confirmations: ActiveValue::Set(1),
                 ..Default::default()
@@ -21565,6 +21588,9 @@ pub(crate) mod send_end_tests {
             .unwrap()
         };
         let asset_transfer = |bt, asset_id: Option<&str>| {
+            if let Some(id) = asset_id {
+                seed_asset_row(&wallet, id);
+            }
             db.set_asset_transfer(DbAssetTransferActMod {
                 user_driven: ActiveValue::Set(true),
                 batch_transfer_idx: ActiveValue::Set(bt),
@@ -21577,7 +21603,6 @@ pub(crate) mod send_end_tests {
             db.set_transfer(DbTransferActMod {
                 asset_transfer_idx: ActiveValue::Set(at),
                 requested_assignment: ActiveValue::Set(Some(requested)),
-                incoming: ActiveValue::Set(true),
                 recipient_type: ActiveValue::Set(Some(RecipientTypeFull::Blind {
                     unblinded_utxo: u.clone(),
                 })),
@@ -21893,6 +21918,7 @@ pub(crate) mod send_end_tests {
     fn list_transfers_scopes() {
         let (mut wallet, _) = setup();
         let send = seed_batch(&wallet, "t", TransferStatus::Initiated, false, None);
+        seed_asset_row(&wallet, "other");
         // an extra allocation moved along by the send is not user driven
         let extra = wallet
             .database
@@ -21907,7 +21933,6 @@ pub(crate) mod send_end_tests {
             .database
             .set_transfer(DbTransferActMod {
                 asset_transfer_idx: ActiveValue::Set(extra),
-                incoming: ActiveValue::Set(false),
                 ..Default::default()
             })
             .unwrap();
@@ -21983,14 +22008,12 @@ pub(crate) mod send_end_tests {
     #[test]
     fn saved_transfer_keeps_unsigned_psbt() {
         use crate::keys::generate_keys;
-        use crate::utils::MemStock;
         use crate::wallet::idb_store::WalletSnapshot;
         use crate::wallet::offline::test_wallet::make_test_wallet_with_keys;
 
         let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
         let mut wallet = make_test_wallet_with_keys(keys.clone());
         wallet.online_data = Some(OnlineData::for_test(INDEXER_URL));
-        *wallet.rgb_stock.borrow_mut() = Some(MemStock::default());
         let (_, input) = seed_input(&wallet);
         let map = BTreeMap::from([(
             s!("asset"),
@@ -22035,8 +22058,10 @@ pub(crate) mod send_end_tests {
             .unwrap();
         assert_eq!(received.psbt, None);
 
-        let json = serde_json::to_string(&wallet.snapshot().unwrap()).unwrap();
-        let snapshot: WalletSnapshot = serde_json::from_str(&json).unwrap();
+        let saved = wallet.snapshot().unwrap();
+        let json = serde_json::to_string(&saved).unwrap();
+        let mut snapshot: WalletSnapshot = serde_json::from_str(&json).unwrap();
+        snapshot.database = saved.database;
         let mut restored = make_test_wallet_with_keys(keys);
         restored.restore_from_snapshot(snapshot).unwrap();
         check(&restored);
@@ -22390,7 +22415,7 @@ pub(crate) mod send_end_tests {
         );
         let mut batch = DbBatchTransferActMod {
             idx: ActiveValue::Set(idx),
-            operation_secret_key: ActiveValue::Set(Some(RECIPIENT_SEED.to_vec())),
+            operation_secret_key: ActiveValue::Set(Some(RECIPIENT_SEED.to_vec().into())),
             broadcast_deadline: ActiveValue::Set(deadline),
             ..Default::default()
         };
@@ -22554,7 +22579,7 @@ mod bfa_tests {
     #[test]
     fn bfa_known_circulating_supply_kept_when_unread() {
         use crate::api::evm::tests::{block_on, mock_rpc};
-        use crate::database::memory_db::{ActiveValue, DbAssetActMod};
+        use crate::database::{ActiveValue, DbAssetActMod};
         use crate::no_wallet::{RgbBridgeLocationInfo, RgbEvmContractInfo};
 
         let wallet = crate::wallet::offline::test_wallet::make_test_wallet();
@@ -22572,7 +22597,7 @@ mod bfa_tests {
                         address: s!("0x00000000000000000000000000000000000000b1"),
                     },
                 ))),
-                ..Default::default()
+                ..crate::wallet::offline::test_wallet::asset_row("")
             })
             .unwrap();
         let update = |call_body: Option<&str>| {
@@ -22714,7 +22739,7 @@ mod bfa_tests {
             assert_eq!(issue_bfa("invalid", skip), invalid);
         }
 
-        use crate::database::memory_db::{ActiveValue, DbAssetActMod};
+        use crate::database::{ActiveValue, DbAssetActMod};
         let nia = ContractId::copy_from_slice([1; 32]).unwrap().to_string();
         let linked = ContractId::copy_from_slice([2; 32]).unwrap().to_string();
         let unknown = ContractId::copy_from_slice([3; 32]).unwrap().to_string();
@@ -22728,7 +22753,7 @@ mod bfa_tests {
                     id: ActiveValue::Set(id.clone()),
                     schema: ActiveValue::Set(schema),
                     linked_to_contract: ActiveValue::Set(linked_to),
-                    ..Default::default()
+                    ..crate::wallet::offline::test_wallet::asset_row("")
                 })
                 .unwrap();
         }
@@ -22774,7 +22799,7 @@ mod bfa_tests {
     #[test]
     fn link_begin_refuses_invalid_input() {
         use crate::api::evm::tests::block_on;
-        use crate::database::memory_db::{ActiveValue, DbAssetActMod};
+        use crate::database::{ActiveValue, DbAssetActMod};
 
         let mut wallet = crate::wallet::offline::test_wallet::make_test_wallet();
         wallet.wallet_data.supported_schemas = vec![AssetSchema::Nia, AssetSchema::Ifa];
@@ -22797,7 +22822,7 @@ mod bfa_tests {
                     id: ActiveValue::Set(id.to_string()),
                     schema: ActiveValue::Set(schema),
                     linked_from_contract: ActiveValue::Set(linked_from),
-                    ..Default::default()
+                    ..crate::wallet::offline::test_wallet::asset_row("")
                 })
                 .unwrap();
         }
@@ -23331,7 +23356,7 @@ mod bfa_tests {
     #[test]
     fn burn_refuses_invalid_input() {
         use crate::api::evm::tests::block_on;
-        use crate::database::memory_db::{ActiveValue, DbAssetActMod};
+        use crate::database::{ActiveValue, DbAssetActMod};
 
         let mut wallet = crate::wallet::offline::test_wallet::make_test_wallet();
         wallet.wallet_data.supported_schemas =
@@ -23349,7 +23374,7 @@ mod bfa_tests {
                 .set_asset(DbAssetActMod {
                     id: ActiveValue::Set(id.to_string()),
                     schema: ActiveValue::Set(schema),
-                    ..Default::default()
+                    ..crate::wallet::offline::test_wallet::asset_row("")
                 })
                 .unwrap();
         }
@@ -23389,7 +23414,7 @@ mod bfa_tests {
     #[test]
     fn one_step_calls_refuse_invalid_input() {
         use crate::api::evm::tests::block_on;
-        use crate::database::memory_db::{ActiveValue, DbAssetActMod};
+        use crate::database::{ActiveValue, DbAssetActMod};
 
         // the send and inflate inputs fail before online is checked, if it is checked late
         fn all(wallet: &mut Wallet, online: &Online, addr: &str) -> Vec<Error> {
@@ -23421,7 +23446,7 @@ mod bfa_tests {
                     id: ActiveValue::Set(id.to_string()),
                     schema: ActiveValue::Set(schema),
                     known_circulating_supply: ActiveValue::Set(supply),
-                    ..Default::default()
+                    ..crate::wallet::offline::test_wallet::asset_row("")
                 })
                 .unwrap();
         }
@@ -23560,7 +23585,7 @@ mod bfa_tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn order_wallet(assets: &[(&str, AssetSchema)]) -> (Wallet, Online) {
-        use crate::database::memory_db::{ActiveValue, DbAssetActMod};
+        use crate::database::{ActiveValue, DbAssetActMod};
 
         let mut wallet = crate::wallet::offline::test_wallet::make_test_wallet();
         wallet.wallet_data.supported_schemas = vec![
@@ -23577,7 +23602,7 @@ mod bfa_tests {
                 .set_asset(DbAssetActMod {
                     id: ActiveValue::Set(id.to_string()),
                     schema: ActiveValue::Set(*schema),
-                    ..Default::default()
+                    ..crate::wallet::offline::test_wallet::asset_row("")
                 })
                 .unwrap();
         }
@@ -24548,6 +24573,7 @@ mod sync_options_tests {
     #[test]
     fn save_transfers_syncs_an_unknown_input() {
         let mut wallet = make_test_wallet();
+        crate::wallet::offline::test_wallet::seed_asset_row(&wallet, "asset");
         let _ = wallet
             .bdk_wallet
             .reveal_addresses_to(KeychainKind::External, 0)

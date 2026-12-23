@@ -12,9 +12,7 @@ use super::online::{
 use super::test_bfa::utils::*;
 use super::test_bfa::{funded_wallet, s, send, send_and_settle, settle_both, wallet_data};
 use super::test_receive::new_wallet;
-use crate::database::memory_db::{
-    ActiveValue, DbBatchTransferActMod, DbTransferActMod, DbTxoActMod,
-};
+use crate::database::{ActiveValue, DbBatchTransferActMod, DbTransferActMod, DbTxoActMod};
 use crate::no_wallet::inspection::tests::{
     bump_nonce, commit_to_bundles, fascia_with_bumped_nonce, recommitted, unbalanced_transfer,
 };
@@ -1155,7 +1153,7 @@ async fn receive_settles_after_reload() {
             .iter_transfers()
             .unwrap()
             .into_iter()
-            .find(|t| t.incoming && t.recipient_id.as_deref() == Some(&rid))
+            .find(|t| t.recipient_id.as_deref() == Some(&rid))
             .unwrap()
     };
     let mut transfer: DbTransferActMod = row(&r).into();
@@ -2649,6 +2647,12 @@ async fn send_and_refresh_are_atomic() {
     a.backup("pw").unwrap();
     assert!(!a.backup_info().unwrap());
     let mut before = state(&a);
+    let kept_backup_info = |w: &Wallet| {
+        let mut row = w.database.get_backup_info().unwrap().unwrap();
+        row.last_operation_timestamp.clear();
+        row
+    };
+    let backup_before = kept_backup_info(&a);
     crate::utils::FAULT.with(|f| f.set(Some("send_end")));
     assert_eq!(
         a.send_end(a_on.clone(), signed.clone()).await.err(),
@@ -2660,7 +2664,7 @@ async fn send_and_refresh_are_atomic() {
     // new backup
     let mut after = state(&a);
     for state in [&mut before, &mut after] {
-        state["db"]["backup_info"]["last_operation_timestamp"].take();
+        state["db"]["backup_info"].take();
         let kept = &mut state["transfer_artifacts"][txid.as_str()];
         kept["consignment_bytes"].take();
         kept["signed_tx"].take();
@@ -2673,6 +2677,7 @@ async fn send_and_refresh_are_atomic() {
         }
     }
     assert_eq!(after, before);
+    assert_eq!(kept_backup_info(&a), backup_before);
     assert!(a.backup_info().unwrap());
     let tx = psbt.extract_tx().unwrap();
     assert_eq!(
@@ -2804,7 +2809,8 @@ async fn failed_send_leaves_no_initiated_send() {
     let assert_not_stored = async || {
         let stored = load_snapshot(&key).await.unwrap().unwrap();
         assert!(stored.transfer_artifacts.is_empty());
-        let batches = stored.db.iter_batch_transfers().unwrap();
+        let db = crate::RgbLibDatabase::from_image(&stored.database).unwrap();
+        let batches = db.iter_batch_transfers().unwrap();
         assert!(
             batches
                 .iter()
@@ -4355,7 +4361,7 @@ async fn out_of_band_ack_broadcasts_once() {
 
     // an out-of-band recipient has no key and no invoice expiration
     for t in a.database.iter_transfers().unwrap() {
-        if !t.incoming && t.recipient_id.as_ref().is_some_and(|id| rids.contains(id)) {
+        if t.recipient_id.as_ref().is_some_and(|id| rids.contains(id)) {
             assert_eq!(t.recipient_pubkey, None);
             assert_eq!(t.invoice_expiration, None);
         }

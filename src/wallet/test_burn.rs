@@ -7,7 +7,7 @@ use super::test_send::{
     ResetMocks, begin_map, consignment as saved_consignment, esplora_config, inspect_schema_rules,
     invoice, issue, proven, witness_ord, witness_ords,
 };
-use crate::database::memory_db::{ActiveValue, DbAssetActMod};
+use crate::database::{ActiveValue, DbAssetActMod};
 use crate::no_wallet::inspect_fascia;
 use crate::no_wallet::inspection::tests::{conceal_split, tampered_fascia};
 use crate::utils::INDEXER_SYNCS;

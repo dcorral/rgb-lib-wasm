@@ -297,7 +297,8 @@ pub async fn put_raw_value(key: &str, value: &str) {
     tx.await.unwrap();
 }
 
-/// Read the raw value under `key` in the wallet store of IndexedDB.
+/// Read the value under `key` in the wallet store of IndexedDB: a raw string, or the state of a
+/// record.
 #[allow(dead_code)]
 pub async fn raw_value(key: &str) -> Option<String> {
     let db = wallet_db().await;
@@ -310,7 +311,10 @@ pub async fn raw_value(key: &str) -> Option<String> {
         .unwrap()
         .await
         .unwrap()
-        .and_then(|value| value.as_string())
+        .and_then(|value| {
+            let state = js_sys::Reflect::get(&value, &"state".into());
+            value.as_string().or_else(|| state.ok()?.as_string())
+        })
 }
 
 /// Return `None` when `fut` is not ready within `ms`.

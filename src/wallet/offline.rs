@@ -1249,7 +1249,7 @@ impl Transfer {
             sender_transport_endpoint,
             invoice_string: x.invoice_string.clone(),
             psbt: td.psbt,
-            burn_reason: x.burn_reason.clone(),
+            burn_reason: td.burn_reason,
         }
     }
 }
@@ -1636,8 +1636,6 @@ impl WalletManifest {
     }
 }
 
-pub(crate) type BdkPersister = super::memory_store::MemoryStore<ChangeSet>;
-
 /// Build the colored and vanilla signers of a wallet from its descriptors.
 pub(crate) fn build_signers(
     bdk_wallet: &BdkWallet,
@@ -1664,7 +1662,13 @@ pub(crate) fn build_signers(
     ])
 }
 
-pub(crate) type RgbLibDb = crate::database::memory_db::InMemoryDb;
+/// Details of an outgoing RGB operation that rgb-lib's tables do not hold.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub(crate) struct OperationDetails {
+    /// BIP-174 bytes of the unsigned PSBT the _begin step returns
+    pub(crate) unsigned_psbt: Option<Vec<u8>>,
+    pub(crate) burn_reason: Option<String>,
+}
 
 /// An RGB wallet.
 ///
@@ -1677,7 +1681,7 @@ pub struct Wallet {
     pub(crate) logger: Logger,
     #[cfg_attr(not(feature = "esplora"), allow(dead_code))]
     pub(crate) watch_only: bool,
-    pub(crate) database: Arc<RgbLibDb>,
+    pub(crate) database: Arc<RgbLibDatabase>,
     pub(crate) wallet_dir: PathBuf,
     pub(crate) bdk_wallet: PersistedWallet<BdkPersister>,
     /// Colored and vanilla signers. They are empty for a watch-only wallet.
@@ -1688,6 +1692,8 @@ pub struct Wallet {
     /// In-memory storage for transfer artifacts (replaces filesystem on wasm32).
     /// Key: txid
     pub(crate) transfer_artifacts: HashMap<String, TransferArtifacts>,
+    /// Key: txid
+    pub(crate) operation_details: HashMap<String, OperationDetails>,
     /// In-memory storage for received consignment bytes (replaces filesystem on wasm32).
     /// Key: receive dir of the transfer
     pub(crate) received_consignments: HashMap<String, Vec<u8>>,
@@ -1717,8 +1723,6 @@ pub struct Wallet {
     pub(crate) idb_writer: u64,
     /// Writer and sequence of the snapshot loaded from IndexedDB.
     pub(crate) idb_loaded: Option<(u64, u64)>,
-    /// Persistent in-memory RGB stock.
-    pub(crate) rgb_stock: std::rc::Rc<std::cell::RefCell<Option<crate::utils::MemStock>>>,
     pub(crate) backup_store: Option<std::rc::Rc<super::backup_store::BackupTarget>>,
     pub(crate) backup_versions: std::cell::RefCell<HashMap<String, i64>>,
     pub(crate) last_vss_backup_error: std::cell::RefCell<Option<Error>>,
@@ -1820,6 +1824,9 @@ impl Wallet {
         let logger = Logger::root(slog::Discard, o!());
         info!(logger.clone(), "New wallet in '{:?}'", wallet_dir);
 
+        // RGB-LIB setup
+        let database = Arc::new(RgbLibDatabase::new()?);
+
         // BDK setup
         let WalletDescriptors {
             colored: desc_colored,
@@ -1832,12 +1839,18 @@ impl Wallet {
             .check_genesis_hash(BlockHash::from_byte_array(
                 chain_net.chain_hash().to_bytes(),
             ));
-        let mut bdk_database: BdkPersister = super::memory_store::MemoryStore::new();
-        let bdk_wallet = match wallet_params.load_wallet(&mut bdk_database)? {
+        let mut bdk_database = BdkPersister {
+            database: database.clone(),
+        };
+        let bdk_wallet = match wallet_params
+            .load_wallet(&mut bdk_database)
+            .map_err(BdkPersister::load_error)?
+        {
             Some(wallet) => wallet,
             None => BdkWallet::create(desc_colored.clone(), desc_vanilla.clone())
                 .network(bdk_network)
-                .create_wallet(&mut bdk_database)?,
+                .create_wallet(&mut bdk_database)
+                .map_err(BdkPersister::create_error)?,
         };
         let signers = build_signers(
             &bdk_wallet,
@@ -1865,11 +1878,7 @@ impl Wallet {
                 web_sys::console::warn_1(&msg.into());
             }
         }
-        let mut runtime = RgbRuntime::default();
-        import_supported_schemas(&mut runtime, &supported_schemas)?;
-
-        // RGB-LIB setup
-        let database = crate::database::memory_db::InMemoryDb::new();
+        import_supported_schemas(&mut RgbRuntime::new(database.clone()), &supported_schemas)?;
 
         let mut writer = [0u8; 8];
         getrandom::getrandom(&mut writer).map_err(|e| Error::Internal {
@@ -1883,7 +1892,7 @@ impl Wallet {
             keys,
             logger,
             watch_only,
-            database: Arc::new(database),
+            database,
             wallet_dir,
             bdk_wallet,
             signers,
@@ -1891,6 +1900,7 @@ impl Wallet {
             #[cfg(feature = "esplora")]
             online_data: None,
             transfer_artifacts: HashMap::new(),
+            operation_details: HashMap::new(),
             received_consignments: HashMap::new(),
             received_valid_consignments: HashMap::new(),
             received_consignment_meta: HashMap::new(),
@@ -1907,10 +1917,6 @@ impl Wallet {
             idb_sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             idb_writer,
             idb_loaded: None,
-            rgb_stock: {
-                let stock = std::mem::take(&mut runtime.stock);
-                std::rc::Rc::new(std::cell::RefCell::new(Some(stock)))
-            },
             backup_store: None,
             backup_versions: std::cell::RefCell::new(HashMap::new()),
             last_vss_backup_error: std::cell::RefCell::new(None),
@@ -1926,15 +1932,7 @@ impl Wallet {
     }
 
     pub(crate) fn rgb_runtime(&self) -> Result<RgbRuntime, Error> {
-        let stock = self
-            .rgb_stock
-            .try_borrow_mut()
-            .map_err(|_| Error::Internal {
-                details: s!("RGB runtime already in use"),
-            })?
-            .take()
-            .unwrap_or_default();
-        Ok(RgbRuntime::with_shared_stock(stock, self.rgb_stock.clone()))
+        Ok(RgbRuntime::new(self.database.clone()))
     }
 
     /// Return the data that defines the wallet.
@@ -2170,6 +2168,7 @@ impl Wallet {
                 .set_transport_endpoint(DbTransportEndpointActMod {
                     transport_type: ActiveValue::Set(transport_endpoint.transport_type),
                     endpoint: ActiveValue::Set(transport_endpoint.endpoint.clone()),
+                    ..Default::default()
                 })?,
         };
 
@@ -2200,6 +2199,7 @@ impl Wallet {
                     .set_transport_endpoint(DbTransportEndpointActMod {
                         transport_type: ActiveValue::Set(TransportType::JsonRpc),
                         endpoint: ActiveValue::Set(endpoint.to_string()),
+                        ..Default::default()
                     })?,
             };
         // `used` is false, so the row never shows up as a used endpoint
@@ -2403,6 +2403,7 @@ impl Wallet {
             None => self.database.set_media(DbMediaActMod {
                 digest: ActiveValue::Set(digest),
                 mime: ActiveValue::Set(mime),
+                ..Default::default()
             })?,
         })
     }
@@ -2510,6 +2511,7 @@ impl Wallet {
             token_idx: ActiveValue::Set(token_idx),
             media_idx: ActiveValue::Set(media_idx),
             attachment_id: ActiveValue::Set(attachment_id),
+            ..Default::default()
         })?;
         Ok(())
     }
@@ -2555,6 +2557,7 @@ impl Wallet {
                 details: ActiveValue::Set(token.details),
                 embedded_media: ActiveValue::Set(token.embedded_media.is_some()),
                 reserves: ActiveValue::Set(token.reserves.is_some()),
+                ..Default::default()
             })?;
             if let Some(media) = token.media {
                 self.save_token_media(token_idx, media.digest, media.mime, None)?;
@@ -2563,7 +2566,7 @@ impl Wallet {
                 self.save_token_media(token_idx, media.digest, media.mime, Some(attachment_id))?;
             }
         }
-        Ok(db_asset.try_into_model().unwrap())
+        Ok(sea_orm::TryIntoModel::try_into_model(db_asset)?)
     }
 
     fn _get_btc_balance(&self, keychain: KeychainKind) -> Result<Balance, Error> {
@@ -2653,6 +2656,7 @@ impl Wallet {
             asset_data,
         )?;
         let batch_transfer = DbBatchTransferActMod {
+            incoming: ActiveValue::Set(true),
             status: ActiveValue::Set(TransferStatus::Settled),
             expiration: ActiveValue::Set(None),
             created_at: ActiveValue::Set(created_at),
@@ -2669,7 +2673,6 @@ impl Wallet {
         let asset_transfer_idx = self.database.set_asset_transfer(asset_transfer)?;
         let transfer = DbTransferActMod {
             asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
-            incoming: ActiveValue::Set(true),
             ..Default::default()
         };
         self.database.set_transfer(transfer)?;
@@ -2679,6 +2682,7 @@ impl Wallet {
                 asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                 r#type: ActiveValue::Set(ColoringType::Issue),
                 assignment: ActiveValue::Set(assignment),
+                ..Default::default()
             };
             self.database.set_coloring(db_coloring)?;
         }
@@ -2700,7 +2704,7 @@ impl Wallet {
         precision: u8,
         amounts: Vec<u64>,
     ) -> Result<AssetNIA, Error> {
-        let cp = self.shared_checkpoint("issue_asset_nia");
+        let cp = self.shared_checkpoint("issue_asset_nia")?;
         let res = self._issue_asset_nia(ticker, name, precision, amounts);
         self.commit_shared(cp, res)
     }
@@ -2799,7 +2803,7 @@ impl Wallet {
         amounts: Vec<u64>,
         media: Option<Vec<u8>>,
     ) -> Result<AssetCFA, Error> {
-        let cp = self.shared_checkpoint("issue_asset_cfa");
+        let cp = self.shared_checkpoint("issue_asset_cfa")?;
         let res = self._issue_asset_cfa(name, details, precision, amounts, media);
         self.commit_shared(cp, res)
     }
@@ -2905,7 +2909,7 @@ impl Wallet {
         media: Option<Vec<u8>>,
         attachments: Vec<Vec<u8>>,
     ) -> Result<AssetUDA, Error> {
-        let cp = self.shared_checkpoint("issue_asset_uda");
+        let cp = self.shared_checkpoint("issue_asset_uda")?;
         let res = self._issue_asset_uda(ticker, name, details, precision, media, attachments);
         self.commit_shared(cp, res)
     }
@@ -3074,7 +3078,7 @@ impl Wallet {
         linked_from_contract: Option<String>,
         skip_contract_checks: bool,
     ) -> Result<AssetIFA, Error> {
-        let cp = self.shared_checkpoint("issue_asset_ifa");
+        let cp = self.shared_checkpoint("issue_asset_ifa")?;
         let res = self._issue_asset_ifa(
             ticker,
             name,
@@ -3263,6 +3267,7 @@ impl Wallet {
             asset_data,
         )?;
         let batch_transfer = DbBatchTransferActMod {
+            incoming: ActiveValue::Set(true),
             status: ActiveValue::Set(TransferStatus::Settled),
             expiration: ActiveValue::Set(None),
             created_at: ActiveValue::Set(created_at),
@@ -3279,7 +3284,6 @@ impl Wallet {
         let asset_transfer_idx = self.database.set_asset_transfer(asset_transfer)?;
         let transfer = DbTransferActMod {
             asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
-            incoming: ActiveValue::Set(true),
             ..Default::default()
         };
         self.database.set_transfer(transfer)?;
@@ -3289,6 +3293,7 @@ impl Wallet {
                 asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                 r#type: ActiveValue::Set(ColoringType::Issue),
                 assignment: ActiveValue::Set(Assignment::Fungible(amount)),
+                ..Default::default()
             };
             self.database.set_coloring(db_coloring)?;
         }
@@ -3298,6 +3303,7 @@ impl Wallet {
                 asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                 r#type: ActiveValue::Set(ColoringType::Issue),
                 assignment: ActiveValue::Set(Assignment::InflationRight(amount)),
+                ..Default::default()
             };
             self.database.set_coloring(db_coloring)?;
         }
@@ -3307,6 +3313,7 @@ impl Wallet {
                 asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                 r#type: ActiveValue::Set(ColoringType::Issue),
                 assignment: ActiveValue::Set(Assignment::LinkRight),
+                ..Default::default()
             };
             self.database.set_coloring(db_coloring)?;
         }
@@ -3353,7 +3360,7 @@ impl Wallet {
         linked_from_contract: Option<String>,
         skip_contract_checks: bool,
     ) -> Result<AssetBFA, Error> {
-        let cp = self.shared_checkpoint("issue_asset_bfa");
+        let cp = self.shared_checkpoint("issue_asset_bfa")?;
         let res = self._issue_asset_bfa(
             ticker,
             name,
@@ -3517,6 +3524,7 @@ impl Wallet {
             asset_data,
         )?;
         let batch_transfer = DbBatchTransferActMod {
+            incoming: ActiveValue::Set(true),
             status: ActiveValue::Set(TransferStatus::Settled),
             expiration: ActiveValue::Set(None),
             created_at: ActiveValue::Set(created_at),
@@ -3533,7 +3541,6 @@ impl Wallet {
         let asset_transfer_idx = self.database.set_asset_transfer(asset_transfer)?;
         let transfer = DbTransferActMod {
             asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
-            incoming: ActiveValue::Set(true),
             ..Default::default()
         };
         self.database.set_transfer(transfer)?;
@@ -3543,6 +3550,7 @@ impl Wallet {
                 asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                 r#type: ActiveValue::Set(ColoringType::Issue),
                 assignment: ActiveValue::Set(Assignment::MintRight),
+                ..Default::default()
             };
             self.database.set_coloring(db_coloring)?;
         }
@@ -3552,6 +3560,7 @@ impl Wallet {
                 asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                 r#type: ActiveValue::Set(ColoringType::Issue),
                 assignment: ActiveValue::Set(Assignment::LinkRight),
+                ..Default::default()
             };
             self.database.set_coloring(db_coloring)?;
         }
@@ -3941,7 +3950,7 @@ impl Wallet {
         for txo in txos_to_delete {
             self.database.del_txo(txo)?;
         }
-        Ok(self.database.del_batch_transfer(batch_transfer)?)
+        self.database.del_batch_transfer(batch_transfer)
     }
 
     /// Delete eligible transfers from the database and return true if any transfer has been
@@ -3963,7 +3972,7 @@ impl Wallet {
         batch_transfer_idx: Option<i32>,
         no_asset_only: bool,
     ) -> Result<bool, Error> {
-        let cp = self.shared_checkpoint("delete_transfers");
+        let cp = self.shared_checkpoint("delete_transfers")?;
         let res = self._delete_transfers(batch_transfer_idx, no_asset_only);
         if matches!(res, Ok(false)) {
             return Ok(false);
@@ -4084,20 +4093,11 @@ impl Wallet {
         for transfer in db_data
             .transfers
             .iter()
-            .filter(|t| t.incoming && t.recipient_id.as_deref() == Some(&recipient_id))
+            .filter(|t| t.recipient_id.as_deref() == Some(&recipient_id))
         {
-            let failed = db_data
-                .asset_transfers
-                .iter()
-                .find(|at| at.idx == transfer.asset_transfer_idx)
-                .and_then(|at| {
-                    db_data
-                        .batch_transfers
-                        .iter()
-                        .find(|bt| bt.idx == at.batch_transfer_idx)
-                })
-                .is_some_and(|bt| bt.status == TransferStatus::Failed);
-            if failed {
+            let (_, batch_transfer) =
+                transfer.related_transfers(&db_data.asset_transfers, &db_data.batch_transfers)?;
+            if !batch_transfer.incoming || batch_transfer.failed() {
                 continue;
             }
             if let Some(mint) = self.received_mints.get(&self.get_receive_dir(transfer)) {
@@ -4307,7 +4307,7 @@ impl Wallet {
     /// Media come from the wallet, or else from `media`. A refused import changes nothing.
     /// [`flush`](Wallet::flush) makes an import durable.
     pub fn import_contract(&self, contract: &[u8], media: Vec<Vec<u8>>) -> Result<(), Error> {
-        let cp = self.shared_checkpoint("import_contract");
+        let cp = self.shared_checkpoint("import_contract")?;
         let res = self
             ._import_contract(contract, media)
             .and_then(|m| fault_point("import_contract").map(|()| m));
@@ -4317,7 +4317,7 @@ impl Wallet {
                 self.queue_save()
             }
             Err(e) => {
-                self.rollback_shared(cp);
+                let e = self.rollback_shared(cp, e);
                 Err(e)
             }
         }
@@ -4584,7 +4584,7 @@ impl Wallet {
                 return Err(Error::OnlineNeeded);
             };
             self.check_online(online)?;
-            let cp = self.checkpoint(op);
+            let cp = self.checkpoint(op)?;
             let res = async {
                 self.fast_sync(true).await?;
                 self.fast_sync(false).await?;
@@ -4693,13 +4693,12 @@ impl Wallet {
 
     /// Abort the begun vanilla operation with the given TXID: delete it and release its inputs.
     pub async fn abort_pending_vanilla_tx(&self, txid: String) -> Result<(), Error> {
-        let cp = self.shared_checkpoint("abort_pending_vanilla_tx");
+        let cp = self.shared_checkpoint("abort_pending_vanilla_tx")?;
         let res = self
             ._abort_pending_vanilla_tx(txid)
             .and_then(|()| fault_point(cp.op));
-        if res.is_err() {
-            self.rollback_shared(cp);
-            return res;
+        if let Err(e) = res {
+            return Err(self.rollback_shared(cp, e));
         }
         self.flush().await
     }
@@ -4750,7 +4749,7 @@ impl Wallet {
             .map(|c| c.assignment)
             .collect();
 
-        let kind = if transfer.incoming {
+        let kind = if batch_transfer.incoming {
             if filtered_coloring.clone().count() > 0
                 && filtered_coloring
                     .clone()
@@ -4826,7 +4825,15 @@ impl Wallet {
             TransferKind::Issuance => vec![],
         };
 
-        let psbt = batch_transfer.unsigned_psbt.clone();
+        let details = batch_transfer
+            .txid
+            .as_ref()
+            .filter(|_| !batch_transfer.incoming)
+            .and_then(|txid| self.operation_details.get(txid));
+        let psbt = details.and_then(|d| d.unsigned_psbt.clone());
+        let burn_reason = details
+            .filter(|_| kind == TransferKind::Burn)
+            .and_then(|d| d.burn_reason.clone());
 
         Ok(TransferData {
             kind,
@@ -4840,6 +4847,7 @@ impl Wallet {
             updated_at: batch_transfer.updated_at,
             expiration: batch_transfer.expiration,
             psbt,
+            burn_reason,
         })
     }
 
@@ -5388,10 +5396,14 @@ impl Wallet {
         recipient_id: &str,
     ) -> Result<Vec<DbTransfer>, Error> {
         let mut to_share = vec![];
-        for t in self.database.iter_transfers()? {
-            if !t.incoming
-                || t.recipient_id.as_deref() != Some(recipient_id)
+        let data = self.database.get_db_data(false)?;
+        for t in data.transfers {
+            if t.recipient_id.as_deref() != Some(recipient_id)
                 || !matches!(t.recipient_type, Some(RecipientTypeFull::Witness { .. }))
+                || !t
+                    .related_transfers(&data.asset_transfers, &data.batch_transfers)?
+                    .1
+                    .incoming
             {
                 continue;
             }
@@ -5417,11 +5429,12 @@ impl Wallet {
         min_confirmations: u8,
     ) -> Result<i32, Error> {
         let batch_transfer = DbBatchTransferActMod {
+            incoming: ActiveValue::Set(true),
             status: ActiveValue::Set(TransferStatus::WaitingCounterparty),
             expiration: ActiveValue::Set(Some(data.expiration_timestamp)),
             created_at: ActiveValue::Set(data.created_at),
             min_confirmations: ActiveValue::Set(min_confirmations),
-            operation_secret_key: ActiveValue::Set(Some(data.operation_secret_key.clone())),
+            operation_secret_key: ActiveValue::Set(Some(data.operation_secret_key.clone().into())),
             retention_deadline: ActiveValue::Set(data.retention_deadline),
             ..Default::default()
         };
@@ -5447,6 +5460,7 @@ impl Wallet {
                     quota: ActiveValue::Set(data.quota),
                     asset_id: ActiveValue::Set(data.asset_id.clone()),
                     deadline: ActiveValue::Set(deadline),
+                    ..Default::default()
                 })
             })
             .transpose()?;
@@ -5455,7 +5469,6 @@ impl Wallet {
             receive_dir: ActiveValue::Set(data.receive_dir.clone()),
             asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
             requested_assignment: ActiveValue::Set(Some(data.detected_assignment.clone())),
-            incoming: ActiveValue::Set(true),
             recipient_id: ActiveValue::Set(Some(data.recipient_id.clone())),
             recipient_type: ActiveValue::Set(Some(data.recipient_type_full.clone())),
             invoice_string: ActiveValue::Set(Some(data.invoice_string.clone())),
@@ -5488,6 +5501,7 @@ impl Wallet {
             self.database
                 .set_pending_witness_script(DbPendingWitnessScriptActMod {
                     script: ActiveValue::Set(script_pubkey.to_hex_string()),
+                    ..Default::default()
                 })?;
         }
 
@@ -5547,7 +5561,7 @@ impl Wallet {
         encryption: Option<Encryption>,
         quota: Option<u32>,
     ) -> Result<ReceiveData, Error> {
-        let cp = self.checkpoint("blind_receive");
+        let cp = self.checkpoint("blind_receive")?;
         let res = self
             ._blind_receive(
                 online,
@@ -5670,7 +5684,7 @@ impl Wallet {
         quota: Option<u32>,
         address: Option<String>,
     ) -> Result<ReceiveData, Error> {
-        let cp = self.checkpoint("witness_receive");
+        let cp = self.checkpoint("witness_receive")?;
         let res = self
             ._witness_receive(
                 online,
@@ -5793,7 +5807,7 @@ impl Wallet {
     /// Return a new Bitcoin address from the vanilla wallet, or always the first one when
     /// `address_reuse_vanilla` is set.
     pub fn get_address(&mut self) -> Result<String, Error> {
-        let cp = self.checkpoint("get_address");
+        let cp = self.checkpoint("get_address")?;
         let res = self._get_address();
         self.commit_queued(cp, res)
     }
@@ -5811,16 +5825,16 @@ impl Wallet {
 /// The state an operation on `&self` can change.
 pub(crate) struct SharedCheckpoint {
     op: &'static str,
-    database: RgbLibDb,
-    stock: Option<MemRgbStore>,
+    /// Bytes of the database.
+    image: Vec<u8>,
     /// Number of media at the start. A failed operation keeps the media it added.
     media_len: usize,
 }
 
 /// Roll back to the checkpoint on drop, also when the caller drops the future.
 pub(crate) struct RollbackOnDrop<C: Into<SharedCheckpoint>> {
-    database: Arc<RgbLibDb>,
-    rgb_stock: Rc<RefCell<Option<crate::utils::MemStock>>>,
+    database: Arc<RgbLibDatabase>,
+    logger: Logger,
     pub(crate) cp: Option<C>,
 }
 
@@ -5828,8 +5842,9 @@ impl<C: Into<SharedCheckpoint>> Drop for RollbackOnDrop<C> {
     fn drop(&mut self) {
         if let Some(cp) = self.cp.take() {
             let cp = cp.into();
-            self.database.restore(cp.database);
-            *self.rgb_stock.borrow_mut() = cp.stock.map(Stock::with);
+            if let Err(e) = self.database.restore(&cp.image) {
+                error!(self.logger, "Cannot roll back {}: {e}", cp.op);
+            }
         }
     }
 }
@@ -5846,9 +5861,8 @@ impl RollbackOnDrop<Checkpoint> {
 /// The wallet state an operation can change, restored when the operation fails.
 pub(crate) struct Checkpoint {
     shared: SharedCheckpoint,
-    /// BDK at the start, to tell whether the operation changed it.
-    bdk_changeset: ChangeSet,
     transfer_artifacts: HashMap<String, TransferArtifacts>,
+    operation_details: HashMap<String, OperationDetails>,
     received_consignments: HashMap<String, Vec<u8>>,
     received_consignment_meta: HashMap<String, ReceivedConsignmentMeta>,
     received_unsafe_txids: HashMap<String, BTreeSet<String>>,
@@ -5893,8 +5907,6 @@ impl Wallet {
         &self,
         doing_backup: bool,
     ) -> Result<Option<DbBackupInfo>, Error> {
-        use crate::database::memory_db::{ActiveValue, DbBackupInfoActMod};
-
         let existing = self.database.get_backup_info()?;
         #[cfg(not(target_arch = "wasm32"))]
         let time = now().unix_timestamp_nanos();
@@ -5910,8 +5922,8 @@ impl Wallet {
         };
         let timestamp = ActiveValue::Set(time.to_string());
 
-        if existing.is_some() {
-            let mut act = DbBackupInfoActMod::default();
+        if let Some(existing) = existing {
+            let mut act: DbBackupInfoActMod = existing.into();
             if doing_backup {
                 act.last_backup_timestamp = timestamp;
             } else {
@@ -5927,8 +5939,9 @@ impl Wallet {
         self.database.set_backup_info(DbBackupInfoActMod {
             last_backup_timestamp,
             last_operation_timestamp,
+            ..Default::default()
         })?;
-        Ok(self.database.get_backup_info()?)
+        self.database.get_backup_info()
     }
 
     /// Return the IndexedDB key of this wallet: its directory.
@@ -5962,26 +5975,15 @@ impl Wallet {
     }
 
     pub(crate) fn snapshot(&self) -> Result<super::idb_store::WalletSnapshot, Error> {
-        let stock = self.rgb_stock.try_borrow().map_err(|_| Error::Database {
-            details: s!("RGB runtime is active; wallet state cannot be snapshotted"),
-        })?;
-        let stock = stock.as_ref().ok_or_else(|| Error::Database {
-            details: s!("RGB runtime is active; wallet state cannot be snapshotted"),
-        })?;
-        let rgb_store =
-            super::idb_store::serialize_stock(stock).ok_or_else(|| Error::Database {
-                details: s!("failed to serialize RGB stock"),
-            })?;
-
         Ok(super::idb_store::WalletSnapshot {
             writer: self.idb_writer,
             sequence: self
                 .idb_sequence
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                 + 1,
-            db: self.database.as_ref().clone(),
-            bdk_changeset: self.bdk_database.get_data().clone(),
+            database: self.database.image()?,
             transfer_artifacts: self.transfer_artifacts.clone(),
+            operation_details: self.saved_operation_details()?,
             received_consignments: self.received_consignments.clone(),
             received_consignment_meta: self.received_consignment_meta.clone(),
             received_unsafe_txids: self.received_unsafe_txids.clone(),
@@ -5989,10 +5991,25 @@ impl Wallet {
             received_mints: self.received_mints.clone(),
             media: self.media.borrow().clone(),
             pending_mint_locks: self.pending_mint_locks.clone(),
-            rgb_store,
             manifest: WalletManifest::new(&self.wallet_data, &self.keys),
             backup_versions: self.backup_versions.borrow().clone(),
         })
+    }
+
+    /// The operation details to save: those of the batch transfers that still exist.
+    pub(crate) fn saved_operation_details(
+        &self,
+    ) -> Result<HashMap<String, OperationDetails>, Error> {
+        let mut details = self.operation_details.clone();
+        if !details.is_empty() {
+            let batch_transfers = self.database.iter_batch_transfers()?;
+            details.retain(|txid, _| {
+                batch_transfers
+                    .iter()
+                    .any(|b| b.txid.as_ref() == Some(txid))
+            });
+        }
+        Ok(details)
     }
 
     /// Durably persist the current wallet state to IndexedDB.
@@ -6025,24 +6042,20 @@ impl Wallet {
         snapshot
             .manifest
             .check_settings_unchanged(&self.wallet_data, &self.keys)?;
-        let stock = super::idb_store::deserialize_stock(&snapshot.rgb_store)
-            .map_err(|details| Error::Internal { details })?;
-        let mut runtime = RgbRuntime::default();
-        runtime.stock = stock;
-        import_supported_schemas(&mut runtime, &self.wallet_data.supported_schemas)?;
-        let stock = std::mem::take(&mut runtime.stock);
-
-        // Load the BDK wallet from the changeset into a new store
-        if let Some(changeset) = snapshot.bdk_changeset {
-            let (bdk_database, bdk_wallet) = self.load_bdk(changeset)?;
-            // All parts are valid. Nothing below can fail.
-            self.bdk_database = bdk_database;
-            self.bdk_wallet = bdk_wallet;
-        }
-        self.database = Arc::new(snapshot.db);
+        let database = Arc::new(RgbLibDatabase::from_image(&snapshot.database)?);
+        let (bdk_database, bdk_wallet) = self.load_bdk(database.clone())?;
+        import_supported_schemas(
+            &mut RgbRuntime::new(database.clone()),
+            &self.wallet_data.supported_schemas,
+        )?;
+        // All parts are valid. Nothing below can fail.
+        self.bdk_database = bdk_database;
+        self.bdk_wallet = bdk_wallet;
+        self.database = database;
 
         // Restore complete pending transfers so send_end can resume after a page reload.
         self.transfer_artifacts = snapshot.transfer_artifacts;
+        self.operation_details = snapshot.operation_details;
 
         // Restore received consignments
         self.received_consignments = snapshot.received_consignments;
@@ -6056,19 +6069,17 @@ impl Wallet {
         #[cfg(feature = "esplora")]
         self.pending_releases.clear();
 
-        *self.rgb_stock.borrow_mut() = Some(stock);
         *self.backup_versions.borrow_mut() = snapshot.backup_versions;
 
         Ok(())
     }
 
-    /// Load a BDK wallet from `changeset` into a new store.
+    /// Load the BDK wallet stored in `database`.
     fn load_bdk(
         &self,
-        changeset: ChangeSet,
+        database: Arc<RgbLibDatabase>,
     ) -> Result<(BdkPersister, PersistedWallet<BdkPersister>), Error> {
-        let mut bdk_database: BdkPersister = super::memory_store::MemoryStore::new();
-        bdk_database.set_data(Some(changeset));
+        let mut bdk_database = BdkPersister { database };
 
         let wdata = &self.wallet_data;
         let WalletDescriptors {
@@ -6085,42 +6096,31 @@ impl Wallet {
             ));
 
         let bdk_wallet = wallet_params
-            .load_wallet(&mut bdk_database)?
+            .load_wallet(&mut bdk_database)
+            .map_err(BdkPersister::load_error)?
             .ok_or_else(|| Error::Database {
                 details: s!("persisted BDK changeset did not contain a loadable wallet"),
             })?;
         Ok((bdk_database, bdk_wallet))
     }
 
-    /// Return the BDK changeset with the staged changes.
-    pub(crate) fn bdk_changeset(&self) -> ChangeSet {
-        let mut changeset = self.bdk_database.get_data().clone().unwrap_or_default();
-        if let Some(staged) = self.bdk_wallet.staged() {
-            changeset.merge(staged.clone());
-        }
-        changeset
-    }
-
-    pub(crate) fn shared_checkpoint(&self, op: &'static str) -> SharedCheckpoint {
-        SharedCheckpoint {
+    pub(crate) fn shared_checkpoint(&self, op: &'static str) -> Result<SharedCheckpoint, Error> {
+        Ok(SharedCheckpoint {
             op,
-            database: (*self.database).clone(),
-            stock: self
-                .rgb_stock
-                .borrow()
-                .as_ref()
-                .map(|s| s.as_store().clone()),
+            image: self.database.image()?,
             media_len: self.media.borrow().len(),
-        }
+        })
     }
 
-    pub(crate) fn checkpoint(&mut self, op: &'static str) -> Checkpoint {
+    pub(crate) fn checkpoint(&mut self, op: &'static str) -> Result<Checkpoint, Error> {
         #[cfg(all(test, feature = "esplora"))]
         self.broadcast_txs.clear();
-        Checkpoint {
-            shared: self.shared_checkpoint(op),
-            bdk_changeset: self.bdk_changeset(),
+        // the image must hold the staged changes, to tell whether the operation changed BDK
+        self.bdk_wallet.persist(&mut self.bdk_database)?;
+        Ok(Checkpoint {
+            shared: self.shared_checkpoint(op)?,
             transfer_artifacts: self.transfer_artifacts.clone(),
+            operation_details: self.operation_details.clone(),
             received_consignments: self.received_consignments.clone(),
             received_consignment_meta: self.received_consignment_meta.clone(),
             received_unsafe_txids: self.received_unsafe_txids.clone(),
@@ -6130,27 +6130,42 @@ impl Wallet {
             pending_mint_locks: self.pending_mint_locks.clone(),
             #[cfg(feature = "esplora")]
             releases: self.pending_releases.len(),
-        }
+        })
     }
 
     pub(crate) fn rollback_on_drop<C: Into<SharedCheckpoint>>(&self, cp: C) -> RollbackOnDrop<C> {
         RollbackOnDrop {
             database: self.database.clone(),
-            rgb_stock: self.rgb_stock.clone(),
+            logger: self.logger.clone(),
             cp: Some(cp),
         }
     }
 
-    pub(crate) fn rollback_shared(&self, cp: SharedCheckpoint) {
-        self.database.restore(cp.database);
-        *self.rgb_stock.borrow_mut() = cp.stock.map(Stock::with);
+    /// Roll back to `cp` after the error `e`. Return `e`, with the error of a failed rollback.
+    pub(crate) fn rollback_shared(&self, cp: SharedCheckpoint, e: Error) -> Error {
+        self.restore_image(&cp.image, e).0
     }
 
-    /// Restore `cp` and return whether the operation changed BDK.
-    fn rollback(&mut self, cp: Checkpoint) -> bool {
+    /// Restore the database. Return `e`, with the error of a failed restore, and whether BDK
+    /// changed since the image.
+    fn restore_image(&self, image: &[u8], e: Error) -> (Error, bool) {
+        match self.database.restore(image) {
+            Ok(changed) => (e, changed),
+            Err(r) => (
+                Error::Database {
+                    details: format!("{r}; {e}"),
+                },
+                false,
+            ),
+        }
+    }
+
+    /// Restore `cp` after the error `e`. Return the error to report, and whether the operation
+    /// changed BDK.
+    fn rollback(&mut self, cp: Checkpoint, e: Error) -> (Error, bool) {
         let op = cp.shared.op;
-        self.rollback_shared(cp.shared);
         self.transfer_artifacts = cp.transfer_artifacts;
+        self.operation_details = cp.operation_details;
         self.received_consignments = cp.received_consignments;
         self.received_consignment_meta = cp.received_consignment_meta;
         self.received_unsafe_txids = cp.received_unsafe_txids;
@@ -6165,7 +6180,7 @@ impl Wallet {
         if let Err(e) = self.bdk_wallet.persist(&mut self.bdk_database) {
             error!(self.logger, "Cannot keep the BDK changes of {op}: {e}");
         }
-        self.bdk_changeset() != cp.bdk_changeset
+        self.restore_image(&cp.shared.image, e)
     }
 
     /// End an operation in memory. Restore `cp` on an error that `keep` rejects.
@@ -6182,8 +6197,13 @@ impl Wallet {
             _ if crate::abort::fired() => Err(Error::Aborted),
             res => res,
         };
-        let bdk_changed = matches!(&res, Err(e) if !keep(e)) && self.rollback(cp);
-        (res, bdk_changed)
+        match res {
+            Err(e) if !keep(&e) => {
+                let (e, bdk_changed) = self.rollback(cp, e);
+                (Err(e), bdk_changed)
+            }
+            res => (res, false),
+        }
     }
 
     /// End an operation as `commit_in_memory` does, then save.
@@ -6218,9 +6238,8 @@ impl Wallet {
     ) -> Result<T, Error> {
         let res = res.and_then(|v| fault_point(cp.shared.op).map(|()| v));
         if let Err(e) = res {
-            if self.rollback(cp)
-                && let Err(f) = self.queue_save()
-            {
+            let (e, bdk_changed) = self.rollback(cp, e);
+            if bdk_changed && let Err(f) = self.queue_save() {
                 return Err(Error::Database {
                     details: format!("{f}; {e}"),
                 });
@@ -6240,7 +6259,7 @@ impl Wallet {
         let res = res.and_then(|v| fault_point(cp.op).map(|()| v));
         if let Err(e) = res {
             let media_grew = self.media.borrow().len() != cp.media_len;
-            self.rollback_shared(cp);
+            let e = self.rollback_shared(cp, e);
             if media_grew && let Err(f) = self.queue_save() {
                 return Err(Error::Database {
                     details: format!("{f}; {e}"),
@@ -6588,7 +6607,11 @@ pub(crate) mod test_wallet {
             colored: desc_colored,
             vanilla: desc_vanilla,
         } = keys.build_descriptors(bitcoin_network).unwrap().0;
-        let mut bdk_database: BdkPersister = super::super::memory_store::MemoryStore::new();
+        #[allow(clippy::arc_with_non_send_sync)]
+        let database = Arc::new(RgbLibDatabase::new().unwrap());
+        let mut bdk_database = BdkPersister {
+            database: database.clone(),
+        };
         let bdk_wallet = BdkWallet::create(desc_colored.clone(), desc_vanilla.clone())
             .network(bdk_network)
             .create_wallet(&mut bdk_database)
@@ -6620,7 +6643,7 @@ pub(crate) mod test_wallet {
             keys,
             logger,
             watch_only: false,
-            database: Arc::new(crate::database::memory_db::InMemoryDb::new()),
+            database,
             wallet_dir: PathBuf::from(":memory:"),
             bdk_wallet,
             signers,
@@ -6628,6 +6651,7 @@ pub(crate) mod test_wallet {
             #[cfg(feature = "esplora")]
             online_data: None,
             transfer_artifacts: HashMap::new(),
+            operation_details: HashMap::new(),
             received_consignments: HashMap::new(),
             received_valid_consignments: HashMap::new(),
             received_consignment_meta: HashMap::new(),
@@ -6644,7 +6668,6 @@ pub(crate) mod test_wallet {
             idb_sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             idb_writer: 0,
             idb_loaded: None,
-            rgb_stock: std::rc::Rc::new(std::cell::RefCell::new(None)),
             backup_store: None,
             backup_versions: std::cell::RefCell::new(HashMap::new()),
             last_vss_backup_error: std::cell::RefCell::new(None),
@@ -6670,6 +6693,27 @@ pub(crate) mod test_wallet {
         }
     }
 
+    /// An asset row with every required column.
+    pub(crate) fn asset_row(id: &str) -> DbAssetActMod {
+        DbAssetActMod {
+            id: ActiveValue::Set(id.to_owned()),
+            schema: ActiveValue::Set(AssetSchema::Nia),
+            added_at: ActiveValue::Set(1),
+            initial_supply: ActiveValue::Set(s!("1000")),
+            name: ActiveValue::Set(s!("name")),
+            precision: ActiveValue::Set(0),
+            timestamp: ActiveValue::Set(1),
+            ..Default::default()
+        }
+    }
+
+    /// Add the asset that a seeded transfer refers to, if it is missing.
+    pub(crate) fn seed_asset_row(wallet: &Wallet, id: &str) {
+        if wallet.database.get_asset(id.to_owned()).unwrap().is_none() {
+            wallet.database.set_asset(asset_row(id)).unwrap();
+        }
+    }
+
     pub(crate) fn media_attachment(data: &[u8]) -> Attachment {
         Attachment {
             ty: MediaType::with("text/plain"),
@@ -6687,14 +6731,16 @@ pub(crate) mod test_wallet {
 
     /// Return all the state an operation can change.
     pub(crate) fn state(wallet: &Wallet) -> serde_json::Value {
+        let (stock, db): (BTreeMap<_, _>, BTreeMap<_, _>) = wallet
+            .database
+            .dump()
+            .into_iter()
+            .partition(|(table, _)| table.starts_with("rgb_"));
         serde_json::json!({
-            "db": &*wallet.database,
-            "bdk": wallet.bdk_changeset(),
-            "stock": wallet
-                .rgb_stock
-                .borrow()
-                .as_ref()
-                .map(super::super::idb_store::serialize_stock),
+            "db": db,
+            "stock": stock,
+            "bdk": wallet.database.get_bdk_changeset().unwrap(),
+            "operation_details": wallet.operation_details,
             "transfer_artifacts": wallet.transfer_artifacts,
             "received_consignments": wallet.received_consignments,
             "received_consignment_meta": wallet.received_consignment_meta,
@@ -6824,8 +6870,7 @@ pub(crate) mod test_wallet {
         assert_ne!(revealed(&wallet), before);
         // the stored BDK changeset alone keeps the reveal
         assert!(wallet.bdk_wallet.staged().is_none());
-        let changeset = wallet.bdk_database.get_data().clone().unwrap();
-        let (_, reloaded) = wallet.load_bdk(changeset).unwrap();
+        let (_, reloaded) = wallet.load_bdk(wallet.database.clone()).unwrap();
         assert_eq!(
             revealed(&wallet),
             reloaded.spk_index().last_revealed_indices()
@@ -7252,12 +7297,12 @@ mod keys_and_settings_tests {
 
         let a = make_test_wallet();
         assert!(matches!(
-            a.load_bdk(make_test_wallet().bdk_changeset()).err(),
+            a.load_bdk(make_test_wallet().database).err(),
             Some(Error::Internal { .. })
         ));
         let testnet = make_test_wallet_on_network(a.keys.clone(), BitcoinNetwork::Testnet);
         assert!(matches!(
-            a.load_bdk(testnet.bdk_changeset()).err(),
+            a.load_bdk(testnet.database).err(),
             Some(Error::BitcoinNetworkMismatch)
         ));
     }

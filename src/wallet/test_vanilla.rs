@@ -3,7 +3,7 @@ use wasm_bindgen_test::*;
 use super::test_bfa::utils::*;
 use super::test_bfa::{funded_wallet, wallet_data};
 use crate::database::DbWalletTransaction;
-use crate::database::memory_db::{ActiveValue, DbBackupInfoActMod};
+use crate::database::{ActiveValue, DbBackupInfoActMod};
 use crate::utils::ABORT_AT;
 use crate::wallet::offline::test_wallet::assert_no_partial_change;
 use crate::wallet::online::assert_abort_restores;

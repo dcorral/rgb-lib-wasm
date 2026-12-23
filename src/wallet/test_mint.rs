@@ -8,7 +8,7 @@ use super::test_send::{
     witness_ord,
 };
 use crate::api::evm::CIRCULATING_SUPPLY_SELECTOR;
-use crate::database::memory_db::{ActiveValue, DbTransferActMod};
+use crate::database::{ActiveValue, DbTransferActMod};
 use crate::no_wallet::validation::pending_claims;
 use crate::no_wallet::{
     BundleFilter, Invoice, RgbBridgeLocationInfo, RgbEvmContractInfo, TransitionGlobal,
@@ -37,7 +37,7 @@ use bdk_wallet::KeychainKind;
 use bdk_wallet::bitcoin::{FeeRate, OutPoint, Psbt};
 use rgbstd::containers::LockId;
 use rgbstd::{OpId, Opout, Txid as RgbTxid};
-use serde_json::json;
+use sea_orm::ConnectionTrait as _;
 use std::str::FromStr;
 
 const MINT_AMOUNT: u64 = 100;
@@ -294,17 +294,14 @@ async fn bfa_mint_reused_invoice() {
 
     // the saved wallet has the new outgoing batch, its colorings and the consignment hash
     let saved = load_snapshot(&a.idb_key()).await.unwrap().unwrap();
-    let db_data = saved.db.get_db_data(false).unwrap();
+    let saved = crate::RgbLibDatabase::from_image(&saved.database).unwrap();
+    let db_data = saved.get_db_data(false).unwrap();
     let sent = db_data
         .batch_transfers
         .iter()
         .find(|bt| bt.idx == end.batch_transfer_idx)
         .unwrap();
-    assert!(
-        !sent
-            .incoming(&db_data.asset_transfers, &db_data.transfers)
-            .unwrap()
-    );
+    assert!(!sent.incoming);
     assert_eq!(sent.txid, Some(end.txid.clone()));
     assert_eq!(sent.status, TransferStatus::WaitingConfirmations);
     let asset_transfers: Vec<i32> = db_data
@@ -324,7 +321,7 @@ async fn bfa_mint_reused_invoice() {
     let outgoing: Vec<_> = db_data
         .transfers
         .iter()
-        .filter(|t| asset_transfers.contains(&t.asset_transfer_idx) && !t.incoming)
+        .filter(|t| asset_transfers.contains(&t.asset_transfer_idx))
         .collect();
     assert!(!outgoing.is_empty());
     assert!(
@@ -1276,17 +1273,14 @@ async fn bfa_mint_multi_right_utxo() {
 /// Set `value` in a field of the batch transfer `idx` of `wallet`. The DB API cannot change
 /// every field.
 fn edit_batch_transfer(wallet: &mut Wallet, idx: i32, field: &str, value: i64) {
-    let mut db = serde_json::to_value(&*wallet.database).unwrap();
-    let batch_transfer = db["batch_transfers"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|b| b["idx"] == idx)
+    let res = wallet
+        .database
+        .connection
+        .execute_unprepared(&format!(
+            "UPDATE batch_transfer SET {field} = {value} WHERE idx = {idx}"
+        ))
         .unwrap();
-    batch_transfer[field] = json!(value);
-    let mut snapshot = wallet.snapshot().unwrap();
-    snapshot.db = serde_json::from_value(db).unwrap();
-    wallet.restore_from_snapshot(snapshot).unwrap();
+    assert_eq!(res.rows_affected(), 1);
 }
 
 fn transfer_status(wallet: &mut Wallet, recipient_id: &str) -> TransferStatus {

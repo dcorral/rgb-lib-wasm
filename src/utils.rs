@@ -671,26 +671,18 @@ impl ResolveWitness for DumbResolver {
     }
 }
 
-pub(crate) type MemStock = Stock<MemRgbStore>;
-
-/// Wrapper for the RGB stock.
-/// On drop, the stock is saved back to the shared RefCell for persistence across calls.
-#[derive(Default)]
+/// The RGB stock, kept in the wallet database.
 pub(crate) struct RgbRuntime {
-    /// The RGB stock
-    pub(crate) stock: MemStock,
-    /// Shared storage for persisting the stock back on drop (WASM in-memory persistence)
-    shared_stock: Option<std::rc::Rc<std::cell::RefCell<Option<MemStock>>>>,
+    pub(crate) stock: Stock<RgbDb>,
 }
 
 impl RgbRuntime {
-    pub(crate) fn with_shared_stock(
-        stock: MemStock,
-        shared: std::rc::Rc<std::cell::RefCell<Option<MemStock>>>,
-    ) -> Self {
+    pub(crate) fn new(db: Arc<RgbLibDatabase>) -> Self {
         Self {
-            stock,
-            shared_stock: Some(shared),
+            stock: Stock::with(RgbDb {
+                db,
+                tx: Default::default(),
+            }),
         }
     }
 
@@ -934,15 +926,6 @@ impl RgbRuntime {
     ) -> Result<(), Error> {
         self.stock.upsert_witness(witness_id, witness_ord)?;
         Ok(())
-    }
-}
-
-impl Drop for RgbRuntime {
-    fn drop(&mut self) {
-        if let Some(shared) = self.shared_stock.take() {
-            let stock = std::mem::take(&mut self.stock);
-            *shared.borrow_mut() = Some(stock);
-        }
     }
 }
 

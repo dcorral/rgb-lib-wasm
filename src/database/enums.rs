@@ -1,7 +1,109 @@
 use super::*;
+use crate::no_wallet::{RgbBridgeLocationInfo, RgbEvmContractInfo, RgbRejectListInfo};
+use rgb_lib_migration::{ArrayType, ColumnType, Nullable, Value, ValueTypeErr};
+use sea_orm::{DbErr, JsonValue, QueryResult, TryGetError, TryGetable};
+
+macro_rules! impl_json_column {
+    ($ty:ty) => {
+        impl_json_column!($ty, $ty);
+    };
+    ($ty:ty, $stored:ty) => {
+        impl From<$ty> for Value {
+            fn from(value: $ty) -> Self {
+                Value::Json(Some(Box::new(
+                    <$stored>::serialize(&value, serde_json::value::Serializer).unwrap(),
+                )))
+            }
+        }
+
+        impl TryFrom<Value> for $ty {
+            type Error = sea_orm::DbErr;
+
+            fn try_from(v: Value) -> Result<Self, Self::Error> {
+                match v {
+                    Value::Json(Some(json)) => <$stored>::deserialize(*json)
+                        .map_err(|e| sea_orm::DbErr::Custom(e.to_string())),
+                    _ => Err(sea_orm::DbErr::Type("Expected JSON value".into())),
+                }
+            }
+        }
+
+        impl rgb_lib_migration::ValueType for $ty {
+            fn type_name() -> String {
+                "json".to_string()
+            }
+
+            fn column_type() -> ColumnType {
+                ColumnType::Json
+            }
+
+            fn array_type() -> ArrayType {
+                ArrayType::Json
+            }
+
+            fn try_from(v: Value) -> Result<Self, ValueTypeErr> {
+                <Self as TryFrom<Value>>::try_from(v).map_err(|_| ValueTypeErr)
+            }
+        }
+
+        impl TryGetable for $ty {
+            fn try_get_by<I: sea_orm::ColIdx>(
+                res: &QueryResult,
+                index: I,
+            ) -> Result<Self, TryGetError> {
+                <$stored>::deserialize(JsonValue::try_get_by(res, index)?)
+                    .map_err(|e| TryGetError::DbErr(DbErr::Type(e.to_string())))
+            }
+        }
+
+        impl Nullable for $ty {
+            fn null() -> Value {
+                Value::Json(None)
+            }
+        }
+    };
+}
+
+impl_json_column!(RecipientTypeFull);
+impl_json_column!(Assignment);
+impl_json_column!(RgbBridgeLocationInfo, StoredBridgeLocation);
+impl_json_column!(RgbRejectListInfo, StoredRejectList);
+
+/// The column encoding of rgb-lib. The `camel_case` feature does not change it.
+#[derive(Deserialize, Serialize)]
+#[serde(remote = "RgbEvmContractInfo")]
+struct StoredEvmContract {
+    chain_id: u64,
+    address: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(remote = "RgbBridgeLocationInfo")]
+enum StoredBridgeLocation {
+    Evm(#[serde(with = "StoredEvmContract")] RgbEvmContractInfo),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(remote = "RgbRejectListInfo")]
+enum StoredRejectList {
+    Evm(#[serde(with = "StoredEvmContract")] RgbEvmContractInfo),
+    Url(String),
+}
 
 /// The schema of an asset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Deserialize,
+    Serialize,
+    sea_orm::EnumIter,
+    sea_orm::DeriveActiveEnum,
+)]
+#[sea_orm(rs_type = "u8", db_type = "TinyUnsigned")]
 pub enum AssetSchema {
     /// NIA schema
     Nia = 1,
@@ -172,7 +274,18 @@ impl From<AssetSchema> for SchemaId {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Deserialize,
+    Serialize,
+    sea_orm::EnumIter,
+    sea_orm::DeriveActiveEnum,
+)]
+#[sea_orm(rs_type = "u8", db_type = "TinyUnsigned")]
 pub enum ColoringType {
     Receive = 1,
     Issue = 2,
@@ -188,7 +301,19 @@ impl ColoringType {
 /// How the received RGB amount is checked.
 ///
 /// A mint must pay exactly the requested amount, whatever the policy. A donation is not checked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Deserialize,
+    Serialize,
+    sea_orm::EnumIter,
+    sea_orm::DeriveActiveEnum,
+)]
+#[sea_orm(rs_type = "u8", db_type = "TinyUnsigned")]
 pub enum ReceiveAmountPolicy {
     /// The wallet accepts any received amount, whatever the invoice requests.
     Whatever = 1,
@@ -212,14 +337,36 @@ pub enum RecipientTypeFull {
 }
 
 /// The type of an RGB transport.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Deserialize,
+    Serialize,
+    sea_orm::EnumIter,
+    sea_orm::DeriveActiveEnum,
+)]
+#[sea_orm(rs_type = "u8", db_type = "TinyUnsigned")]
 pub enum TransportType {
     /// HTTP(s) JSON-RPC ([specification](https://github.com/RGB-Tools/rgb-http-json-rpc))
     JsonRpc = 1,
 }
 
 /// The role of a transport endpoint in a transfer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Deserialize,
+    Serialize,
+    sea_orm::EnumIter,
+    sea_orm::DeriveActiveEnum,
+)]
+#[sea_orm(rs_type = "u8", db_type = "TinyUnsigned")]
 pub enum TransportEndpointKind {
     /// The proxy of the recipient, where the sender posts the consignment
     RecipientProxy = 1,
@@ -229,7 +376,19 @@ pub enum TransportEndpointKind {
 
 /// The consignment and media encryption preference of a recipient (mirrors
 /// [`rgbinvoice::Encryption`]).
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(
+    Debug,
+    Copy,
+    Clone,
+    PartialEq,
+    Eq,
+    Hash,
+    Deserialize,
+    Serialize,
+    sea_orm::EnumIter,
+    sea_orm::DeriveActiveEnum,
+)]
+#[sea_orm(rs_type = "u8", db_type = "TinyUnsigned")]
 pub enum Encryption {
     /// Encryption is mandatory for consignment and media (the recipient refuses cleartext)
     Required = 1,
@@ -260,7 +419,20 @@ impl From<Encryption> for rgbinvoice::Encryption {
 }
 
 /// The status of a [`crate::wallet::Transfer`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, Deserialize, Serialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Ord,
+    PartialOrd,
+    Deserialize,
+    Serialize,
+    sea_orm::EnumIter,
+    sea_orm::DeriveActiveEnum,
+)]
+#[sea_orm(rs_type = "u8", db_type = "TinyUnsigned")]
 pub enum TransferStatus {
     /// Transfer has been initiated (PSBT prepared) but not yet finalized
     Initiated = 5,
@@ -334,7 +506,18 @@ impl TransferStatus {
 }
 
 /// The type of a vanilla wallet transaction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Deserialize,
+    Serialize,
+    sea_orm::EnumIter,
+    sea_orm::DeriveActiveEnum,
+)]
+#[sea_orm(rs_type = "u8", db_type = "TinyUnsigned")]
 pub enum WalletTransactionType {
     /// Transaction used to create UTXOs
     CreateUtxos = 1,
@@ -487,7 +670,18 @@ impl TypeOfAssignment {
 }
 
 /// Type of RGB transition
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(
+    Debug,
+    Copy,
+    Clone,
+    PartialEq,
+    Eq,
+    Deserialize,
+    Serialize,
+    sea_orm::EnumIter,
+    sea_orm::DeriveActiveEnum,
+)]
+#[sea_orm(rs_type = "u8", db_type = "TinyUnsigned")]
 pub enum TypeOfTransition {
     /// Inflation transition (issuing new tokens)
     Inflate = 1,
@@ -537,6 +731,26 @@ impl TryFrom<TransitionType> for TypeOfTransition {
             TS_PROPAGATE => Self::Propagate,
             _ => return Err(()),
         })
+    }
+}
+
+/// Secret bytes of a column. Debug hides them.
+#[derive(Clone, Default, PartialEq, Eq, sea_orm::DeriveValueType)]
+pub struct SecretBytes(pub Vec<u8>);
+impl fmt::Debug for SecretBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(crate::REDACTED)
+    }
+}
+impl From<Vec<u8>> for SecretBytes {
+    fn from(b: Vec<u8>) -> Self {
+        Self(b)
+    }
+}
+impl std::ops::Deref for SecretBytes {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        &self.0
     }
 }
 

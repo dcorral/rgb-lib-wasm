@@ -1,22 +1,18 @@
 //! IndexedDB persistence for WASM wallet snapshots.
 
-use bdk_wallet::ChangeSet;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 
 use std::collections::{BTreeSet, HashMap};
 
-use rgbstd::persistence::Stock;
-
-use crate::{
-    Error,
-    database::{memory_db::InMemoryDb, rgb_store::MemRgbStore},
-    utils::MemStock,
-};
+use crate::Error;
 
 const DB_NAME: &str = "rgb_lib_wallet";
 const DB_VERSION: u32 = 1;
 const STORE_NAME: &str = "snapshots";
+/// Fields of the stored record.
+const STATE: &str = "state";
+const DATABASE: &str = "database";
 
 /// A serializable snapshot of wallet state for IndexedDB persistence.
 #[derive(Serialize, Deserialize)]
@@ -25,12 +21,13 @@ pub(crate) struct WalletSnapshot {
     pub writer: u64,
     /// Monotonic wallet-local snapshot sequence used to reject stale writes.
     pub sequence: u64,
-    /// The in-memory RGB-lib database.
-    pub db: InMemoryDb,
-    /// The BDK wallet changeset.
-    pub bdk_changeset: Option<ChangeSet>,
+    /// Bytes of the wallet database. The record keeps them beside the JSON.
+    #[serde(skip)]
+    pub database: Vec<u8>,
     /// Artifacts of RGB operations, and the consignments of ended ones, keyed by TXID.
     pub(crate) transfer_artifacts: HashMap<String, crate::wallet::TransferArtifacts>,
+    /// Details of outgoing RGB operations, keyed by TXID.
+    pub(crate) operation_details: HashMap<String, super::OperationDetails>,
     /// Received consignment bytes keyed by receive dir of the transfer.
     #[serde(default)]
     pub received_consignments: HashMap<String, Vec<u8>>,
@@ -46,8 +43,6 @@ pub(crate) struct WalletSnapshot {
     pub(crate) pending_mint_locks: HashMap<String, super::PendingMintLocks>,
     /// Media bytes keyed by hex digest.
     pub(crate) media: HashMap<String, Vec<u8>>,
-    /// Encoded RGB store (base64).
-    pub rgb_store: String,
     /// Settings and public keys of the wallet.
     pub(crate) manifest: super::WalletManifest,
     /// Version that the wallet last wrote or restored, per store label.
@@ -77,6 +72,27 @@ async fn open_db() -> Result<idb::Database, String> {
         .map_err(|e| format!("IndexedDB open error: {e:?}"))
 }
 
+/// Return the JSON state of a stored record. Refuse the record of an earlier version.
+fn record_state(record: &JsValue) -> Result<String, String> {
+    if record.is_string() {
+        return Err(
+            "this wallet was saved as JSON by an earlier version of rgb-lib-wasm, which this \
+             version cannot read; the saved data is unchanged"
+                .to_string(),
+        );
+    }
+    js_sys::Reflect::get(record, &STATE.into())
+        .ok()
+        .and_then(|state| state.as_string())
+        .ok_or_else(|| "IndexedDB record has no state".to_string())
+}
+
+#[derive(Deserialize)]
+struct SnapshotTurn {
+    writer: u64,
+    sequence: u64,
+}
+
 /// Save a wallet snapshot to IndexedDB under the given key.
 ///
 /// `loaded` is the writer and sequence of the snapshot this wallet loaded from IndexedDB.
@@ -100,6 +116,17 @@ pub(crate) async fn save_snapshot(
         .map_err(|e| format!("IndexedDB store error: {e:?}"))?;
 
     let json_str = serde_json::to_string(snapshot).map_err(|e| format!("Serialize error: {e}"))?;
+    let record = js_sys::Object::new();
+    for (field, value) in [
+        (STATE, JsValue::from_str(&json_str)),
+        (
+            DATABASE,
+            js_sys::Uint8Array::from(&snapshot.database[..]).into(),
+        ),
+    ] {
+        js_sys::Reflect::set(&record, &field.into(), &value)
+            .map_err(|e| format!("Serialize error: {e:?}"))?;
+    }
     let js_key = JsValue::from_str(key);
     if let Some(existing) = store
         .get(js_key.clone())
@@ -107,11 +134,8 @@ pub(crate) async fn save_snapshot(
         .await
         .map_err(|e| format!("IndexedDB get error: {e:?}"))?
     {
-        let json = existing
-            .as_string()
-            .ok_or_else(|| "IndexedDB value is not a string".to_string())?;
-        let existing: WalletSnapshot =
-            serde_json::from_str(&json).map_err(|e| format!("Deserialize error: {e}"))?;
+        let existing: SnapshotTurn = serde_json::from_str(&record_state(&existing)?)
+            .map_err(|e| format!("Deserialize error: {e}"))?;
         if (existing.writer != snapshot.writer
             && Some((existing.writer, existing.sequence)) != loaded)
             || existing.sequence >= snapshot.sequence
@@ -124,10 +148,8 @@ pub(crate) async fn save_snapshot(
             ));
         }
     }
-    let js_val = JsValue::from_str(&json_str);
-
     store
-        .put(&js_val, Some(&js_key))
+        .put(&record, Some(&js_key))
         .map_err(|e| format!("IndexedDB put error: {e:?}"))?
         .await
         .map_err(|e| format!("IndexedDB put error: {e:?}"))?;
@@ -202,24 +224,6 @@ impl SaveQueue {
     }
 }
 
-/// Serialize the RGB store of a stock to base64 for snapshot persistence.
-pub(crate) fn serialize_stock(stock: &MemStock) -> Option<String> {
-    use base64::{Engine as _, engine::general_purpose};
-
-    let bytes = stock.as_store().to_bytes().ok()?;
-    Some(general_purpose::STANDARD.encode(bytes))
-}
-
-/// Deserialize an RGB Stock from base64.
-pub(crate) fn deserialize_stock(store_b64: &str) -> Result<MemStock, String> {
-    use base64::{Engine as _, engine::general_purpose};
-
-    let bytes = general_purpose::STANDARD
-        .decode(store_b64)
-        .map_err(|e| e.to_string())?;
-    Ok(Stock::with(MemRgbStore::from_bytes(&bytes)?))
-}
-
 async fn load_value(key: &str) -> Result<Option<JsValue>, String> {
     let db = open_db().await?;
     let tx = db
@@ -271,10 +275,16 @@ pub(crate) async fn load_snapshot(key: &str) -> Result<Option<WalletSnapshot>, E
         .map_err(|details| Error::Database { details })?
     {
         Some(js_val) => {
-            let json_str = js_val.as_string().ok_or_else(|| Error::Database {
-                details: "IndexedDB value is not a string".to_string(),
-            })?;
-            Ok(Some(decode_snapshot(&json_str)?))
+            let json = record_state(&js_val).map_err(|details| Error::Database { details })?;
+            let mut snapshot = decode_snapshot(&json)?;
+            snapshot.database = js_sys::Reflect::get(&js_val, &DATABASE.into())
+                .ok()
+                .and_then(|bytes| bytes.dyn_into::<js_sys::Uint8Array>().ok())
+                .ok_or_else(|| Error::Database {
+                    details: "IndexedDB record has no database".to_string(),
+                })?
+                .to_vec();
+            Ok(Some(snapshot))
         }
         None => Ok(None),
     }
@@ -308,22 +318,14 @@ mod tests {
     }
 
     #[test]
-    fn stock_serialize_round_trip_empty() {
-        let stock = MemStock::default();
-        let s = serialize_stock(&stock).expect("serialize empty stock");
-
-        let restored = deserialize_stock(&s).expect("deserialize empty stock");
-        assert_eq!(restored.contracts().count(), 0);
-    }
-
-    #[test]
     fn stock_serialize_round_trip_with_contract() {
         use crate::{AssetSpec, ContractTerms, DumbResolver, Precision, RicardianContract};
         use rgbstd::contract::ContractBuilder;
         use rgbstd::txout::BlindSeal;
         use rgbstd::{Amount, ChainNet, Identity, Txid as RgbTxid};
 
-        let mut stock = MemStock::default();
+        let w = crate::wallet::offline::test_wallet::make_test_wallet();
+        let mut stock = w.rgb_runtime().unwrap().stock;
         stock
             .import_schema_definition(NonInflatableAsset::schema_definition())
             .expect("import schema");
@@ -373,9 +375,6 @@ mod tests {
                 .any(|c| c.is_ok_and(|c| c.id == contract_id))
         );
 
-        // Serialize → JSON round-trip (simulates IndexedDB save/load)
-        let s = serialize_stock(&stock).expect("serialize stock with contract");
-
         let mut transfer_artifact = crate::wallet::TransferArtifacts::default();
         transfer_artifact
             .consignment_bytes
@@ -384,12 +383,17 @@ mod tests {
         transfer_artifact.signed_tx = Some(vec![9]);
         transfer_artifact.fascia = Some(vec![7, 8]);
         let pml = crate::wallet::offline::test_wallet::pending_mint_locks();
-        let w = crate::wallet::offline::test_wallet::make_test_wallet();
         let snapshot = WalletSnapshot {
             writer: 1,
             sequence: 1,
-            db: InMemoryDb::new(),
-            bdk_changeset: None,
+            database: w.database.image().unwrap(),
+            operation_details: HashMap::from([(
+                "funding-txid".to_owned(),
+                super::super::OperationDetails {
+                    unsigned_psbt: Some(vec![8]),
+                    burn_reason: Some("ab".to_owned()),
+                },
+            )]),
             transfer_artifacts: HashMap::from([("funding-txid".to_owned(), transfer_artifact)]),
             received_consignments: HashMap::from([("rid".to_owned(), vec![5])]),
             received_consignment_meta: HashMap::from([(
@@ -421,7 +425,6 @@ mod tests {
             )]),
             pending_mint_locks: HashMap::from([("rid".to_owned(), pml)]),
             media: HashMap::from([("digest".to_owned(), vec![10])]),
-            rgb_store: s,
             manifest: super::super::WalletManifest::new(&w.wallet_data, &w.keys),
             backup_versions: HashMap::from([(store_label("vss", &["x", "y", "z"]), 7)]),
         };
@@ -469,13 +472,15 @@ mod tests {
             serde_json::to_string(&snapshot.manifest).unwrap()
         );
 
-        let restored = deserialize_stock(&restored_snapshot.rgb_store).expect("deserialize stock");
-
         assert_eq!(
-            serialize_stock(&restored).as_deref(),
-            Some(restored_snapshot.rgb_store.as_str()),
-            "every stored table must survive the round-trip"
+            restored_snapshot.operation_details,
+            snapshot.operation_details
         );
+        assert!(!json.contains("\"database\""));
+
+        let database = crate::RgbLibDatabase::from_image(&snapshot.database).unwrap();
+        assert_eq!(database.dump(), w.database.dump());
+        let restored = crate::RgbRuntime::new(std::sync::Arc::new(database)).stock;
 
         // Contract must survive the round-trip
         assert!(
