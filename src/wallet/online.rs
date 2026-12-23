@@ -11174,7 +11174,6 @@ impl Wallet {
         let mut runtime = self.rgb_runtime()?;
         let tx = self._broadcast_psbt(psbt).await?;
         runtime.consume_fascia(fascia, None)?;
-        // Drop runtime so Stock returns to RefCell before auto-save
         drop(runtime);
 
         self.transfer_artifacts.insert(
@@ -11555,7 +11554,6 @@ impl Wallet {
             .await?;
         let tx = self._broadcast_psbt(psbt).await?;
         runtime.consume_fascia(fascia, None)?;
-        // Drop runtime so Stock returns to RefCell before auto-save
         drop(runtime);
         self.transfer_artifacts.insert(
             txid.clone(),

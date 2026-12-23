@@ -15,7 +15,9 @@
 //! RGB asset operations.
 //!
 //! ## Database
-//! An in-memory database with IndexedDB persistence is used for data storage.
+//! Wallet, RGB and BDK data are in one in-memory SQLite database with the schema of rgb-lib.
+//! IndexedDB keeps the bytes of the database. A wallet saved as JSON by an earlier version is
+//! refused and stays unchanged.
 //!
 //! ## Api
 //! RGB asset transfers require the exchange of off-chain data in the form of consignment or media

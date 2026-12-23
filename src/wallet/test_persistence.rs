@@ -1,6 +1,7 @@
 //! Persistence and backup store tests that use crate internals.
 
 mod persistence {
+    use crate::wallet::offline::test_wallet::state;
     use crate::wallet::test_bfa::utils;
     use std::collections::HashMap;
     use wasm_bindgen_test::*;
@@ -207,6 +208,80 @@ mod persistence {
         drop(wallet_b);
         let restored = Wallet::new(wd_b, sk_b).await.unwrap();
         assert_eq!(restored.rgb_contract_ids().unwrap(), contract_ids);
+    }
+
+    const JSON_WALLET: &str =
+        include_str!("../../tests/fixtures/storage/snapshot-1.0.0-beta.9.json");
+
+    fn is_json_refusal(details: &str) -> bool {
+        details.contains("saved as JSON by an earlier version")
+    }
+
+    /// Test: a wallet saved as JSON by 1.0.0-beta.9 is refused and stays in IndexedDB.
+    #[wasm_bindgen_test]
+    async fn json_wallet_is_refused_on_load() {
+        let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
+        let (wd, sk) = test_wallet_data(&keys, vec![AssetSchema::Nia], "/tmp/json-load");
+        let fp = &keys.master_fingerprint;
+        let key = format!("{}/{fp}", wd.data_dir);
+        put_raw_value(&key, JSON_WALLET).await;
+        for res in [
+            Wallet::load(&wd.data_dir, fp, None).await,
+            Wallet::new(wd.clone(), sk).await,
+        ] {
+            assert!(
+                matches!(&res, Err(Error::Database { details }) if is_json_refusal(details)),
+                "{:?}",
+                res.err()
+            );
+        }
+        assert_eq!(raw_value(&key).await.as_deref(), Some(JSON_WALLET));
+    }
+
+    /// Test: a save does not replace a wallet saved as JSON.
+    #[wasm_bindgen_test]
+    async fn json_wallet_is_never_overwritten() {
+        let (wd, sk) = flushed_empty_wallet("json-save").await;
+        let wallet = Wallet::new(wd, sk).await.unwrap();
+        let key = wallet.idb_key();
+        put_raw_value(&key, JSON_WALLET).await;
+        let snapshot = wallet.snapshot().unwrap();
+        let e = save_snapshot(&key, &snapshot, None).await.unwrap_err();
+        assert!(is_json_refusal(&e), "{e}");
+        let res = wallet.flush().await;
+        assert!(
+            matches!(&res, Err(Error::Database { details }) if is_json_refusal(details)),
+            "{res:?}"
+        );
+        assert_eq!(raw_value(&key).await.as_deref(), Some(JSON_WALLET));
+    }
+
+    /// Test: a save whose transaction aborts keeps the previous state, and the next save commits.
+    #[wasm_bindgen_test]
+    async fn aborted_save_keeps_previous_state() {
+        let (wd, sk) = flushed_empty_wallet("aborted-save").await;
+        let wallet = Wallet::new(wd.clone(), sk.clone()).await.unwrap();
+        let before = state(&wallet);
+        wallet.update_backup_info(false).unwrap();
+        let changed = state(&wallet);
+        assert_ne!(changed, before);
+
+        run_js(
+            "const put = IDBObjectStore.prototype.put;
+            IDBObjectStore.prototype.put = function (...args) {
+                IDBObjectStore.prototype.put = put;
+                const request = put.apply(this, args);
+                this.transaction.abort();
+                return request;
+            };",
+        );
+        assert!(wallet.flush().await.is_err());
+        let reloaded = Wallet::new(wd.clone(), sk.clone()).await.unwrap();
+        assert_eq!(state(&reloaded), before);
+
+        wallet.flush().await.unwrap();
+        let reloaded = Wallet::new(wd, sk).await.unwrap();
+        assert_eq!(state(&reloaded), changed);
     }
 
     /// Test: a backup returns its bytes when only the save fails, and the save error stays.

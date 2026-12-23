@@ -2645,7 +2645,6 @@ impl Wallet {
         runtime
             .import_contract(validated_contract.clone(), &DumbResolver)
             .expect("failure importing issued contract");
-        // Drop runtime so Stock returns to RefCell before auto-save
         drop(runtime);
 
         let asset = self.add_asset_to_db(
@@ -3242,7 +3241,6 @@ impl Wallet {
         runtime
             .import_contract(validated_contract.clone(), &DumbResolver)
             .expect("failure importing issued contract");
-        // Drop runtime so Stock returns to RefCell before auto-save
         drop(runtime);
 
         let asset_data = LocalAssetData {
@@ -3499,7 +3497,6 @@ impl Wallet {
         runtime
             .import_contract(validated_contract.clone(), &DumbResolver)
             .expect("failure importing issued contract");
-        // Drop runtime so Stock returns to RefCell before auto-save
         drop(runtime);
 
         let asset_data = LocalAssetData {
@@ -5493,7 +5490,6 @@ impl Wallet {
         if let Some(blind_seal) = data.blind_seal {
             let mut runtime = self.rgb_runtime()?;
             runtime.store_secret_seal(blind_seal)?;
-            // Drop runtime so Stock returns to RefCell before auto-save
             drop(runtime);
         }
 
@@ -6708,6 +6704,7 @@ pub(crate) mod test_wallet {
     }
 
     /// Add the asset that a seeded transfer refers to, if it is missing.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn seed_asset_row(wallet: &Wallet, id: &str) {
         if wallet.database.get_asset(id.to_owned()).unwrap().is_none() {
             wallet.database.set_asset(asset_row(id)).unwrap();
@@ -6801,6 +6798,52 @@ pub(crate) mod test_wallet {
             .iter()
             .map(|tx| tx.compute_txid().to_string())
             .collect()
+    }
+
+    #[test]
+    fn backup_info_updates_twice() {
+        let wallet = make_test_wallet();
+        let update = |doing_backup| wallet.update_backup_info(doing_backup).unwrap().unwrap();
+        let (first, second, backup) = (update(false), update(false), update(true));
+        assert_eq!([second.idx, backup.idx], [first.idx; 2]);
+        assert_ne!(
+            second.last_operation_timestamp,
+            first.last_operation_timestamp
+        );
+        assert_eq!(second.last_backup_timestamp, first.last_backup_timestamp);
+        assert_eq!(
+            backup.last_operation_timestamp,
+            second.last_operation_timestamp
+        );
+        assert_ne!(backup.last_backup_timestamp, second.last_backup_timestamp);
+    }
+
+    #[test]
+    fn failed_rollback_is_reported() {
+        let mut wallet = make_test_wallet();
+        let mut cp = wallet.checkpoint("op").unwrap();
+        cp.shared.image.truncate(100);
+        let failed = Err::<(), _>(Error::Internal {
+            details: s!("first"),
+        });
+        let res = wallet.commit_in_memory(cp, failed, |_| false).0;
+        assert!(
+            matches!(&res, Err(Error::Database { details })
+                if details.contains("; ") && details.contains("first")),
+            "{res:?}"
+        );
+        assert!(wallet.snapshot().is_err());
+    }
+
+    #[test]
+    fn invalid_image_changes_nothing() {
+        let mut wallet = make_test_wallet();
+        wallet.update_backup_info(false).unwrap();
+        let before = state(&wallet);
+        let mut snapshot = wallet.snapshot().unwrap();
+        snapshot.database = b"not a database".to_vec();
+        assert!(wallet.restore_from_snapshot(snapshot).is_err());
+        assert_eq!(state(&wallet), before);
     }
 
     #[test]

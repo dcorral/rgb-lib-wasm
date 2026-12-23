@@ -690,6 +690,8 @@ async fn send_enters_the_stock_at_broadcast() {
     let copy = Wallet::new(a.get_wallet_data(), a.get_keys())
         .await
         .unwrap();
+    assert_eq!(state(&copy), state(&a));
+    assert!(copy.operation_details[&txid].unsigned_psbt.is_some());
     assert_eq!(copy.get_reserved_outpoints().unwrap(), inputs);
     end(&mut a, &a_on, signed).await;
     assert_eq!(a.get_reserved_outpoints().unwrap(), inputs);

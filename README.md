@@ -9,7 +9,7 @@ A WebAssembly port of [rgb-lib](https://github.com/RGB-Tools/rgb-lib) for managi
 
 rgb-lib-wasm lets you issue, send, and receive RGB assets from a web browser. It replaces the native Rust dependencies (filesystem, SQLite, TCP sockets) with browser-compatible alternatives:
 
-- **In-memory database** with IndexedDB persistence
+- **In-memory SQLite database** with the schema of rgb-lib and IndexedDB persistence
 - **Esplora indexer** over HTTP
 - **Encrypted backup** to a local file or a remote VSS server
 
@@ -175,6 +175,12 @@ await navigator.locks.request(name, async () => {
 before returning. They return an error instead of silently starting from fresh
 state when a stored snapshot cannot be read or decoded. A stored wallet of
 another network gives `BitcoinNetworkMismatch`.
+
+Wallet, RGB and BDK data are in one in-memory SQLite database with the schema of
+rgb-lib. A save writes one IndexedDB record in one strict transaction: `database`
+holds the bytes of the database, and `state` holds as JSON what is outside it, like
+media and consignments. A wallet saved as JSON by version 1.0.0-beta.9 or earlier
+is refused with a `Database` error. Its record stays unchanged.
 
 Rust `Wallet::flush()` and JavaScript `wallet.flush()` resolve only after the
 IndexedDB read-write transaction commits. Persist dependent application state,
