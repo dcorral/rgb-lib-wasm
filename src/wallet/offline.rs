@@ -6187,7 +6187,12 @@ impl Wallet {
         res: Result<T, Error>,
         keep: fn(&Error) -> bool,
     ) -> (Result<T, Error>, bool) {
-        let res = res.and_then(|v| fault_point(cp.shared.op).map(|()| v));
+        let res = res.and_then(|v| {
+            // the save must hold the change address that BDK revealed for a TX
+            self.bdk_wallet.persist(&mut self.bdk_database)?;
+            fault_point(cp.shared.op)?;
+            Ok(v)
+        });
         let res = match res {
             Err(e) if keep(&e) => Err(e),
             _ if crate::abort::fired() => Err(Error::Aborted),
