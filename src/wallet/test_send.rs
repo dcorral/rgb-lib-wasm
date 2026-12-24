@@ -305,7 +305,6 @@ fn balance(wallet: &Wallet, asset_id: &str) -> Balance {
 pub(super) fn witness_ords(wallet: &Wallet) -> BTreeMap<RgbTxid, WitnessOrd> {
     wallet
         .rgb_runtime()
-        .unwrap()
         .stock
         .as_store()
         .all_witness_ords()
@@ -2021,7 +2020,7 @@ pub(super) fn proven(consignment: &RgbTransfer) -> HashMap<String, bool> {
 }
 
 fn stored_proof(wallet: &Wallet, txid: &str) -> bool {
-    let runtime = wallet.rgb_runtime().unwrap();
+    let runtime = wallet.rgb_runtime();
     let txid = RgbTxid::from_str(txid).unwrap();
     runtime
         .stock
@@ -2317,7 +2316,6 @@ async fn spv_proofs() {
 
     // update_witnesses resolves a stored witness from the header of its stored proof
     c.rgb_runtime()
-        .unwrap()
         .upsert_witness(witness_1, WitnessOrd::Tentative)
         .unwrap();
     refuse_tx_lookups(&[&txid_1]);
@@ -2337,7 +2335,6 @@ async fn spv_proofs() {
     // store `proof` for txid_1 and make it tentative again with upsert_witness
     let good = c
         .rgb_runtime()
-        .unwrap()
         .stock
         .as_store()
         .witness_spv_proof(witness_1)
@@ -2345,7 +2342,6 @@ async fn spv_proofs() {
         .unwrap();
     let set_proof = |proof: &SpvProof| {
         c.rgb_runtime()
-            .unwrap()
             .stock
             .store_spv_proofs([(witness_1, proof.clone())])
             .unwrap();
@@ -3676,7 +3672,7 @@ fn seal_on(outpoint: &Outpoint) -> GraphSeal {
 
 /// Save the seal as a blind receive does.
 fn store_secret_seal(wallet: &Wallet, seal: GraphSeal) {
-    let mut runtime = wallet.rgb_runtime().unwrap();
+    let mut runtime = wallet.rgb_runtime();
     runtime.store_secret_seal(seal).unwrap();
 }
 

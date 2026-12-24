@@ -430,3 +430,115 @@ impl bdk_wallet::WalletPersister for BdkPersister {
         persister.database.update_bdk_changeset(changeset)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bdk_wallet::bitcoin::{TxIn, absolute::LockTime, hashes::Hash as _, transaction::Version};
+
+    const TPUB: &str = "tpubD6NzVbkrYhZ4WLczPJWReQycCJdd6YVWXubbVUFnJ5KgU5MDQrD998ZJLSmaB7GVcCnJSDWprxmrGkJ6SvgQC6QAffVpqSvonXmeizXcrkN";
+
+    fn tx() -> BdkTransaction {
+        BdkTransaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![TxOut {
+                value: BdkAmount::from_sat(1000),
+                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            }],
+        }
+    }
+
+    // every table
+    #[test]
+    fn changeset_round_trip() {
+        let db = RgbLibDatabase::new().unwrap();
+        let tx = tx();
+        let txid = tx.compute_txid();
+        let descriptor =
+            |path| Descriptor::<DescriptorPublicKey>::from_str(&format!("wpkh({TPUB}/{path}/*)"));
+        let mut changeset = ChangeSet {
+            descriptor: Some(descriptor(0).unwrap()),
+            change_descriptor: Some(descriptor(1).unwrap()),
+            network: Some(BdkNetwork::Regtest),
+            ..Default::default()
+        };
+        changeset
+            .local_chain
+            .blocks
+            .insert(100, Some(BlockHash::from_byte_array([7; 32])));
+        changeset.tx_graph.txs.insert(Arc::new(tx));
+        changeset.tx_graph.txouts.insert(
+            OutPoint::new(txid, 0),
+            TxOut {
+                value: BdkAmount::from_sat(2000),
+                script_pubkey: ScriptBuf::from_bytes(vec![0x52]),
+            },
+        );
+        changeset.tx_graph.anchors.insert((
+            ConfirmationBlockTime {
+                block_id: BlockId {
+                    height: 123,
+                    hash: BlockHash::from_byte_array([9; 32]),
+                },
+                confirmation_time: 456,
+            },
+            txid,
+        ));
+        changeset.tx_graph.first_seen.insert(txid, 111);
+        changeset.tx_graph.last_seen.insert(txid, 222);
+        // beyond i64::MAX
+        changeset.tx_graph.last_evicted.insert(txid, u64::MAX);
+        changeset
+            .indexer
+            .last_revealed
+            .insert(DescriptorId::from_str(&"03".repeat(32)).unwrap(), 5);
+        changeset
+            .locked_outpoints
+            .outpoints
+            .insert(OutPoint::new(txid, 1), true);
+
+        // the second write takes the upsert path
+        for _ in 0..2 {
+            db.update_bdk_changeset(&changeset).unwrap();
+        }
+        assert_eq!(db.get_bdk_changeset().unwrap(), changeset);
+    }
+
+    #[test]
+    fn partial_tx_changeset_keeps_stored_columns() {
+        let db = RgbLibDatabase::new().unwrap();
+        let tx = tx();
+        let txid = tx.compute_txid();
+        let mut changeset = ChangeSet::default();
+        changeset.tx_graph.txs.insert(Arc::new(tx.clone()));
+        changeset.tx_graph.first_seen.insert(txid, 111);
+        db.update_bdk_changeset(&changeset).unwrap();
+        let mut changeset = ChangeSet::default();
+        changeset.tx_graph.last_seen.insert(txid, 222);
+        db.update_bdk_changeset(&changeset).unwrap();
+
+        let loaded = db.get_bdk_changeset().unwrap().tx_graph;
+        assert_eq!(loaded.txs, BTreeSet::from([Arc::new(tx)]));
+        assert_eq!(loaded.first_seen.get(&txid), Some(&111));
+        assert_eq!(loaded.last_seen.get(&txid), Some(&222));
+    }
+
+    #[test]
+    fn last_revealed_never_regresses() {
+        let db = RgbLibDatabase::new().unwrap();
+        let descriptor_id = DescriptorId::from_str(&"03".repeat(32)).unwrap();
+        // a stale index does not lower the stored one
+        for (written, stored) in [(4, 4), (0, 4), (7, 7)] {
+            let mut changeset = ChangeSet::default();
+            changeset
+                .indexer
+                .last_revealed
+                .insert(descriptor_id, written);
+            db.update_bdk_changeset(&changeset).unwrap();
+            let loaded = db.get_bdk_changeset().unwrap().indexer.last_revealed;
+            assert_eq!(loaded.get(&descriptor_id), Some(&stored));
+        }
+    }
+}

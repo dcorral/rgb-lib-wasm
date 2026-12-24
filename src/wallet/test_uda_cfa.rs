@@ -166,7 +166,6 @@ async fn media_from_bytes() {
 fn stock_schema_ids(wallet: &Wallet) -> HashSet<SchemaId> {
     wallet
         .rgb_runtime()
-        .unwrap()
         .schemata()
         .unwrap()
         .into_iter()
@@ -347,7 +346,6 @@ async fn issue_cfa_success() {
     let cid = rgbstd::ContractId::from_str(&asset.asset_id).unwrap();
     let terms = w
         .rgb_runtime()
-        .unwrap()
         .contract_wrapper::<schemata::CollectibleFungibleAsset>(cid)
         .unwrap()
         .contract_terms();
@@ -612,7 +610,6 @@ async fn issue_uda_success() {
     let cid = rgbstd::ContractId::from_str(&bare.asset_id).unwrap();
     let allocations: Vec<rgbstd::Allocation> = w
         .rgb_runtime()
-        .unwrap()
         .contract_wrapper::<schemata::UniqueDigitalAsset>(cid)
         .unwrap()
         .allocations(rgbstd::contract::FilterIncludeAll)
@@ -1291,7 +1288,6 @@ async fn send_received_uda_success() {
     let cid = rgbstd::ContractId::from_str(&uda).unwrap();
     let allocations: Vec<rgbstd::Allocation> = c
         .rgb_runtime()
-        .unwrap()
         .contract_wrapper::<schemata::UniqueDigitalAsset>(cid)
         .unwrap()
         .allocations(rgbstd::contract::FilterIncludeAll)

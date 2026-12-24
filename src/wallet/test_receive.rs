@@ -1407,7 +1407,7 @@ async fn out_of_band_donation_skips_amount_policy() {
     }
 }
 
-fn set_expiration(wallet: &Wallet, idx: i32, expiration: i64) {
+pub(super) fn set_expiration(wallet: &Wallet, idx: i32, expiration: i64) {
     let mut batch = DbBatchTransferActMod {
         idx: ActiveValue::Set(idx),
         expiration: ActiveValue::Set(Some(expiration)),

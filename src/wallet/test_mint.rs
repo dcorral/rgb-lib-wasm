@@ -3,6 +3,7 @@ use wasm_bindgen_test::*;
 
 use super::test_bfa::utils::*;
 use super::test_bfa::*;
+use super::test_receive::set_expiration;
 use super::test_send::{
     ResetMocks, esplora_config, inspect_schema_rules, serve_media, test_media, validations,
     witness_ord,
@@ -37,7 +38,6 @@ use bdk_wallet::KeychainKind;
 use bdk_wallet::bitcoin::{FeeRate, OutPoint, Psbt};
 use rgbstd::containers::LockId;
 use rgbstd::{OpId, Opout, Txid as RgbTxid};
-use sea_orm::ConnectionTrait as _;
 use std::str::FromStr;
 
 const MINT_AMOUNT: u64 = 100;
@@ -1270,19 +1270,6 @@ async fn bfa_mint_multi_right_utxo() {
     );
 }
 
-/// Set `value` in a field of the batch transfer `idx` of `wallet`. The DB API cannot change
-/// every field.
-fn edit_batch_transfer(wallet: &mut Wallet, idx: i32, field: &str, value: i64) {
-    let res = wallet
-        .database
-        .connection
-        .execute_unprepared(&format!(
-            "UPDATE batch_transfer SET {field} = {value} WHERE idx = {idx}"
-        ))
-        .unwrap();
-    assert_eq!(res.rows_affected(), 1);
-}
-
 fn transfer_status(wallet: &mut Wallet, recipient_id: &str) -> TransferStatus {
     wallet
         .list_transfers(AssetFilter::AnyOrNone, TransferScope::All)
@@ -1449,7 +1436,7 @@ async fn bfa_mint_receiver_checks() {
 
     // a checked mint is not failed by its expiration, even with no EVM RPC URL
     let now = crate::utils::now().unix_timestamp();
-    edit_batch_transfer(&mut b, rcv.batch_transfer_idx, "expiration", now - 1000);
+    set_expiration(&b, rcv.batch_transfer_idx, now - 1000);
     let no_evm = b.go_online(go_online_options(false)).await.unwrap();
     b.refresh(no_evm.clone(), None, vec![], false)
         .await
@@ -2280,8 +2267,8 @@ async fn bfa_mint_never_failed_by_clock() {
     // past the invoice expiration, failing the expired transfers checks the mint and does not
     // fail it, on either side
     let now = crate::utils::now().unix_timestamp();
-    edit_batch_transfer(&mut b, receive.batch_transfer_idx, "expiration", now - 1000);
-    edit_batch_transfer(&mut a, res.batch_transfer_idx, "expiration", now - 1000);
+    set_expiration(&b, receive.batch_transfer_idx, now - 1000);
+    set_expiration(&a, res.batch_transfer_idx, now - 1000);
     assert!(
         b.get_received_mint(receive.recipient_id.clone())
             .unwrap()
@@ -2401,7 +2388,7 @@ async fn bfa_mint_never_failed_by_clock() {
     )
     .await
     .unwrap();
-    edit_batch_transfer(&mut b, receive.batch_transfer_idx, "expiration", now - 1000);
+    set_expiration(&b, receive.batch_transfer_idx, now - 1000);
     assert!(
         b.fail_transfers(b_online.clone(), None, false, false)
             .await

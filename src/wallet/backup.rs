@@ -1,6 +1,7 @@
 //! WASM backup: encrypt/decrypt wallet state to/from bytes.
 
 use amplify::s;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chacha20poly1305::{Key, KeyInit, XChaCha20Poly1305, XNonce, aead::Aead};
 use scrypt::{Params, phc::Salt, scrypt};
 use serde::{Deserialize, Serialize};
@@ -211,19 +212,9 @@ impl super::Wallet {
         if payload.manifest.bitcoin_network != self.wallet_data.bitcoin_network {
             return Err(Error::BitcoinNetworkMismatch);
         }
-        use base64::Engine as _;
-        use bdk_core::Merge as _;
-
-        let database = base64::engine::general_purpose::STANDARD
+        let database = STANDARD
             .decode(&payload.database)
             .map_err(|_| Error::InvalidBackup)?;
-        // Without a BDK changeset the restore skips the descriptor check.
-        if !crate::database::RgbLibDatabase::from_image(&database)
-            .and_then(|db| db.get_bdk_changeset())
-            .is_ok_and(|changeset| !changeset.is_empty())
-        {
-            return Err(Error::InvalidBackup);
-        }
 
         let snapshot = super::idb_store::WalletSnapshot {
             writer: 0,
@@ -241,7 +232,11 @@ impl super::Wallet {
             manifest: payload.manifest,
             backup_versions: self.backup_versions.borrow().clone(),
         };
-        self.restore_from_snapshot(snapshot)
+        self.restore_from_snapshot(snapshot).map_err(|e| match e {
+            // an unreadable database, or one with no BDK data
+            Error::Database { .. } => Error::InvalidBackup,
+            e => e,
+        })
     }
 
     /// Returns true if the wallet has been modified since the last backup.
@@ -474,10 +469,8 @@ impl super::Wallet {
 
     /// Serialize the wallet state to JSON bytes (shared by local backup and VSS).
     fn serialize_backup_payload(&self) -> Result<Vec<u8>, Error> {
-        use base64::Engine as _;
-
         let payload = WalletBackupPayload {
-            database: base64::engine::general_purpose::STANDARD.encode(self.database.image()?),
+            database: STANDARD.encode(self.database.image()?),
             transfer_artifacts: self.transfer_artifacts.clone(),
             operation_details: self.saved_operation_details()?,
             received_consignments: self.received_consignments.clone(),
@@ -1239,7 +1232,9 @@ mod tests {
         );
         let mut wallet = wallet_with_transfer(keys.clone());
         let mut payload = backup_payload_of(crate::wallet::SinglesigKeys::from_keys(&keys, None));
-        for bad in ["not base64!", "bm90IGEgZGF0YWJhc2U="] {
+        // the last one has no BDK data
+        let empty = STANDARD.encode(crate::RgbLibDatabase::new().unwrap().image().unwrap());
+        for bad in ["not base64!", "bm90IGEgZGF0YWJhc2U=", &empty] {
             payload.database = bad.to_string();
             let err = assert_failed_restore_keeps_wallet(&mut wallet, &payload);
             assert_eq!(err, Error::InvalidBackup);
@@ -1250,15 +1245,13 @@ mod tests {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn failed_restore_of_other_wallet_keeps_wallet() {
-        use base64::Engine as _;
-
         use crate::keys::generate_keys;
 
         let mut wallet = wallet_with_transfer(generate_keys(
             crate::BitcoinNetwork::Regtest,
             crate::WitnessVersion::Taproot,
         ));
-        let mut payload = backup_payload_of(crate::wallet::SinglesigKeys::from_keys(
+        let payload = backup_payload_of(crate::wallet::SinglesigKeys::from_keys(
             &generate_keys(
                 crate::BitcoinNetwork::Regtest,
                 crate::WitnessVersion::Taproot,
@@ -1266,12 +1259,6 @@ mod tests {
             None,
         ));
         assert_failed_restore_keeps_wallet(&mut wallet, &payload);
-
-        // a database with no BDK data
-        let empty = crate::RgbLibDatabase::new().unwrap().image().unwrap();
-        payload.database = base64::engine::general_purpose::STANDARD.encode(empty);
-        let err = assert_failed_restore_keeps_wallet(&mut wallet, &payload);
-        assert_eq!(err, Error::InvalidBackup);
     }
 
     #[cfg(feature = "esplora")]

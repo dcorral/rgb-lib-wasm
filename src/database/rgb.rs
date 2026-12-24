@@ -4,24 +4,24 @@ use super::*;
 use crate::database::db::RgbLibDatabase;
 use crate::database::entities::prelude::*;
 use crate::database::entities::{
-    rgb_aluvm_lib::ActiveModel as DbAluvmLibActMod,
-    rgb_assignment::{ActiveModel as DbAssignmentActMod, Model as DbAssignment},
-    rgb_bundle::ActiveModel as DbBundleActMod,
-    rgb_bundle_contract::ActiveModel as DbBundleContractActMod,
-    rgb_bundle_witness::ActiveModel as DbBundleWitnessActMod,
-    rgb_genesis::{ActiveModel as DbGenesisActMod, Model as DbGenesis},
-    rgb_global_state::{ActiveModel as DbGlobalStateActMod, Model as DbGlobalState},
-    rgb_invalid_op::ActiveModel as DbInvalidOpActMod,
-    rgb_op_bundle::ActiveModel as DbOpBundleActMod,
-    rgb_op_input::{ActiveModel as DbOpInputActMod, Model as DbOpInput},
-    rgb_outpoint_opout::ActiveModel as DbOutpointOpoutActMod,
-    rgb_schema::{ActiveModel as DbSchemaActMod, Model as DbSchema},
-    rgb_schema_type_lib::ActiveModel as DbSchemaTypeLibActMod,
-    rgb_secret_seal::ActiveModel as DbSecretSealActMod,
-    rgb_secret_seal_opout::ActiveModel as DbSecretSealOpoutActMod,
-    rgb_type_lib::ActiveModel as DbTypeLibActMod,
-    rgb_witness::{ActiveModel as DbWitnessActMod, Model as DbWitness},
-    rgb_witness_ord::{ActiveModel as DbWitnessOrdActMod, Model as DbWitnessOrd},
+    rgb_aluvm_lib::{self, ActiveModel as DbAluvmLibActMod},
+    rgb_assignment::{self, ActiveModel as DbAssignmentActMod, Model as DbAssignment},
+    rgb_bundle::{self, ActiveModel as DbBundleActMod},
+    rgb_bundle_contract::{self, ActiveModel as DbBundleContractActMod},
+    rgb_bundle_witness::{self, ActiveModel as DbBundleWitnessActMod},
+    rgb_genesis::{self, ActiveModel as DbGenesisActMod, Model as DbGenesis},
+    rgb_global_state::{self, ActiveModel as DbGlobalStateActMod, Model as DbGlobalState},
+    rgb_invalid_op::{self, ActiveModel as DbInvalidOpActMod},
+    rgb_op_bundle::{self, ActiveModel as DbOpBundleActMod},
+    rgb_op_input::{self, ActiveModel as DbOpInputActMod, Model as DbOpInput},
+    rgb_outpoint_opout::{self, ActiveModel as DbOutpointOpoutActMod},
+    rgb_schema::{self, ActiveModel as DbSchemaActMod, Model as DbSchema},
+    rgb_schema_type_lib::{self, ActiveModel as DbSchemaTypeLibActMod},
+    rgb_secret_seal::{self, ActiveModel as DbSecretSealActMod},
+    rgb_secret_seal_opout::{self, ActiveModel as DbSecretSealOpoutActMod},
+    rgb_type_lib::{self, ActiveModel as DbTypeLibActMod},
+    rgb_witness::{self, ActiveModel as DbWitnessActMod, Model as DbWitness},
+    rgb_witness_ord::{self, ActiveModel as DbWitnessOrdActMod, Model as DbWitnessOrd},
 };
 use rgbstd::{
     BundleId, RevealedData, Vout,
@@ -51,13 +51,6 @@ impl RgbDb {
         &self.db.connection
     }
 }
-
-use crate::database::entities::{
-    rgb_aluvm_lib, rgb_assignment, rgb_bundle, rgb_bundle_contract, rgb_bundle_witness,
-    rgb_genesis, rgb_global_state, rgb_invalid_op, rgb_op_bundle, rgb_op_input, rgb_outpoint_opout,
-    rgb_schema, rgb_schema_type_lib, rgb_secret_seal, rgb_secret_seal_opout, rgb_type_lib,
-    rgb_witness, rgb_witness_ord,
-};
 
 /// Max number of values bound in a single query.
 const QUERY_CHUNK: usize = 400;

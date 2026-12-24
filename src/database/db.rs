@@ -8,7 +8,7 @@ use rusqlite::Connection;
 use rusqlite::backup::{Backup, StepResult};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, Database, DatabaseConnection,
-    EntityTrait, ExprTrait, QueryFilter, QueryOrder, QuerySelect,
+    EntityTrait, ExprTrait, JoinType, QueryFilter, QueryOrder, QuerySelect, RelationTrait,
 };
 
 use crate::database::entities::{
@@ -37,7 +37,7 @@ fn unpaid_invoices<'a>(
     asset_transfers: &[DbAssetTransfer],
     batch_transfers: &[DbBatchTransfer],
     colorings: &[DbColoring],
-) -> Vec<(&'a DbTransfer, &'a Outpoint)> {
+) -> Vec<(&'a DbTransfer, DbAssetTransfer, &'a Outpoint)> {
     let colored: HashSet<i32> = colorings.iter().map(|c| c.asset_transfer_idx).collect();
     transfers
         .iter()
@@ -47,7 +47,7 @@ fn unpaid_invoices<'a>(
                 .related_transfers(asset_transfers, batch_transfers)
                 .ok()
                 .filter(|(_, bt)| bt.incoming && bt.status.waiting_counterparty())
-                .map(|_| (t, unblinded_utxo)),
+                .map(|(at, _)| (t, at, unblinded_utxo)),
             _ => None,
         })
         .collect()
@@ -297,9 +297,7 @@ impl RgbLibDatabase {
     }
 
     pub(crate) fn set_batch_transfer(&self, mut row: DbBatchTransferActMod) -> Result<i32, Error> {
-        if row.updated_at.is_not_set() {
-            row.updated_at = row.created_at.clone();
-        }
+        row.updated_at = row.created_at.clone();
         Ok(e::BatchTransfer::insert(row)
             .exec(&self.connection)?
             .last_insert_id)
@@ -433,13 +431,10 @@ impl RgbLibDatabase {
         exclude_asset_transfer_idx: i32,
     ) -> Result<Vec<DbColoring>, Error> {
         let mut query = e::Coloring::find()
+            .join(JoinType::InnerJoin, coloring::Relation::AssetTransfer.def())
             .join(
-                sea_orm::JoinType::InnerJoin,
-                sea_orm::RelationTrait::def(&coloring::Relation::AssetTransfer),
-            )
-            .join(
-                sea_orm::JoinType::InnerJoin,
-                sea_orm::RelationTrait::def(&asset_transfer::Relation::BatchTransfer),
+                JoinType::InnerJoin,
+                asset_transfer::Relation::BatchTransfer.def(),
             )
             .filter(coloring::Column::TxoIdx.eq(txo_idx))
             .filter(coloring::Column::AssetTransferIdx.ne(exclude_asset_transfer_idx))
@@ -467,7 +462,7 @@ impl RgbLibDatabase {
             &data.colorings,
         )
         .into_iter()
-        .filter(|(t, utxo)| t.idx != exclude_transfer_idx && *utxo == outpoint)
+        .filter(|(t, _, utxo)| t.idx != exclude_transfer_idx && *utxo == outpoint)
         .count())
     }
 
@@ -480,13 +475,11 @@ impl RgbLibDatabase {
             &data.colorings,
         )
         .into_iter()
-        .filter(|(t, _)| {
+        .filter(|(t, at, _)| {
             t.requested_assignment == Some(Assignment::MintRight)
-                && data.asset_transfers.iter().any(|at| {
-                    at.idx == t.asset_transfer_idx && at.asset_id.as_deref() == Some(asset_id)
-                })
+                && at.asset_id.as_deref() == Some(asset_id)
         })
-        .map(|(t, utxo)| (t.idx, utxo.clone()))
+        .map(|(t, _, utxo)| (t.idx, utxo.clone()))
         .collect())
     }
 
@@ -982,7 +975,7 @@ impl RgbLibDatabase {
         let mut pending_blinded_utxos =
             unpaid_invoices(&transfers, &asset_transfers, &batch_transfers, &colorings)
                 .into_iter()
-                .fold(HashMap::new(), |mut acc, (_, utxo)| {
+                .fold(HashMap::new(), |mut acc, (_, _, utxo)| {
                     *acc.entry(utxo).or_insert(0) += 1;
                     acc
                 });
@@ -1330,7 +1323,6 @@ mod tests {
         DbBatchTransferActMod {
             status: ActiveValue::Set(status),
             created_at: ActiveValue::Set(1000),
-            updated_at: ActiveValue::Set(1000),
             min_confirmations: ActiveValue::Set(1),
             incoming: ActiveValue::Set(true),
             ..Default::default()

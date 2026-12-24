@@ -282,7 +282,7 @@ pub(super) async fn opouts_holding(
 ) -> Vec<Vec<Opout>> {
     let unspents = wallet.list_unspents(None, false, true).await.unwrap();
     let contract_id = ContractId::from_str(asset_id).unwrap();
-    let runtime = wallet.rgb_runtime().unwrap();
+    let runtime = wallet.rgb_runtime();
     unspents
         .into_iter()
         .filter(|u| {

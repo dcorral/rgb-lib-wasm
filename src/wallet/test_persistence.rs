@@ -256,7 +256,16 @@ mod persistence {
         assert_eq!(raw_value(&key).await.as_deref(), Some(JSON_WALLET));
     }
 
-    /// Test: a save whose transaction aborts keeps the previous state, and the next save commits.
+    /// Abort the transaction of the next IndexedDB write after its `put` succeeds.
+    const ABORT_NEXT_PUT: &str = "const put = IDBObjectStore.prototype.put;
+            IDBObjectStore.prototype.put = function (...args) {
+                IDBObjectStore.prototype.put = put;
+                const request = put.apply(this, args);
+                request.addEventListener('success', () => this.transaction.abort());
+                return request;
+            };";
+
+    /// Test: a save that aborts after its write keeps the previous state, and the next save commits.
     #[wasm_bindgen_test]
     async fn aborted_save_keeps_previous_state() {
         let (wd, sk) = flushed_empty_wallet("aborted-save").await;
@@ -266,15 +275,7 @@ mod persistence {
         let changed = state(&wallet);
         assert_ne!(changed, before);
 
-        run_js(
-            "const put = IDBObjectStore.prototype.put;
-            IDBObjectStore.prototype.put = function (...args) {
-                IDBObjectStore.prototype.put = put;
-                const request = put.apply(this, args);
-                this.transaction.abort();
-                return request;
-            };",
-        );
+        run_js(ABORT_NEXT_PUT);
         assert!(wallet.flush().await.is_err());
         let reloaded = Wallet::new(wd.clone(), sk.clone()).await.unwrap();
         assert_eq!(state(&reloaded), before);
@@ -282,6 +283,31 @@ mod persistence {
         wallet.flush().await.unwrap();
         let reloaded = Wallet::new(wd, sk).await.unwrap();
         assert_eq!(state(&reloaded), changed);
+    }
+
+    /// Test: a save that waits in line does not store the change of an operation that failed.
+    #[wasm_bindgen_test]
+    async fn queued_save_does_not_store_a_rolled_back_change() {
+        let (wd, sk) = flushed_empty_wallet("queued-rollback").await;
+        let mut wallet = Wallet::new(wd.clone(), sk.clone()).await.unwrap();
+        wallet.get_address().unwrap(); // its save waits
+        let kept = state(&wallet);
+        let cp = wallet.shared_checkpoint("test").unwrap();
+        wallet.update_backup_info(false).unwrap();
+        assert_ne!(state(&wallet), kept);
+        run_js(ABORT_NEXT_PUT);
+        let e = wallet.flush().await.unwrap_err();
+        wallet.rollback_shared(cp, e);
+        assert_eq!(state(&wallet), kept);
+        assert!(
+            poll_until(3000, || std::future::ready(
+                wallet.last_save_error().is_none()
+            ))
+            .await,
+            "the waiting save did not run"
+        );
+        let reloaded = Wallet::new(wd, sk).await.unwrap();
+        assert_eq!(state(&reloaded), kept);
     }
 
     /// Test: a backup returns its bytes when only the save fails, and the save error stays.

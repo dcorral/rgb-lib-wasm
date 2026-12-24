@@ -153,8 +153,12 @@ pub(crate) async fn save_snapshot(
         .map_err(|e| format!("IndexedDB put error: {e:?}"))?
         .await
         .map_err(|e| format!("IndexedDB put error: {e:?}"))?;
-    tx.await
+    let res = tx
+        .await
         .map_err(|e| format!("IndexedDB commit error: {e:?}"))?;
+    if !res.is_committed() {
+        return Err("IndexedDB aborted the save".to_string());
+    }
     Ok(())
 }
 
@@ -191,28 +195,78 @@ pub(crate) fn request_persistent_storage() {
 #[derive(Default)]
 pub(crate) struct SaveQueue {
     turn: tokio::sync::Mutex<()>,
+    /// The newest snapshot not yet committed. It holds the state of the older ones, which are
+    /// dropped: each one holds a copy of the database.
+    next: std::cell::RefCell<Option<std::rc::Rc<WalletSnapshot>>>,
     /// Newest sequence written.
     written: std::cell::Cell<u64>,
     /// Error of the last write, until a write commits.
     failed: std::cell::RefCell<Option<String>>,
 }
 
+/// Puts the older snapshot back in line on drop, unless the newer one left the line.
+struct PutBack<'a> {
+    queue: &'a SaveQueue,
+    sequence: u64,
+    older: Option<std::rc::Rc<WalletSnapshot>>,
+}
+
+impl Drop for PutBack<'_> {
+    fn drop(&mut self) {
+        let mut next = self.queue.next.borrow_mut();
+        if next.as_ref().is_some_and(|n| n.sequence == self.sequence) {
+            *next = self.older.take();
+        }
+    }
+}
+
 impl SaveQueue {
-    /// Write the snapshot after the writes before it.
-    /// Skip a snapshot older than one written: that one holds its state.
+    /// Put the snapshot in line, in place of an older one. Return its sequence.
+    pub(crate) fn push(&self, snapshot: WalletSnapshot) -> u64 {
+        let sequence = snapshot.sequence;
+        *self.next.borrow_mut() = Some(snapshot.into());
+        sequence
+    }
+
+    /// Put the snapshot in line and write it. When it is not written, the older one is in line
+    /// again: the caller undoes the change, and a waiting write must not store it.
+    pub(crate) async fn push_and_write(
+        &self,
+        key: &str,
+        snapshot: WalletSnapshot,
+        loaded: Option<(u64, u64)>,
+    ) -> Result<(), String> {
+        let sequence = snapshot.sequence;
+        let _put_back = PutBack {
+            queue: self,
+            sequence,
+            older: self.next.replace(Some(snapshot.into())),
+        };
+        self.write(key, sequence, loaded).await
+    }
+
+    /// Write the newest snapshot after the writes before it.
+    /// Do nothing when the snapshot `sequence`, or a newer one, is written.
     pub(crate) async fn write(
         &self,
         key: &str,
-        snapshot: &WalletSnapshot,
+        sequence: u64,
         loaded: Option<(u64, u64)>,
     ) -> Result<(), String> {
         let _turn = self.turn.lock().await;
-        if snapshot.sequence <= self.written.get() {
+        if sequence <= self.written.get() {
             return Ok(());
         }
-        let res = save_snapshot(key, snapshot, loaded).await;
+        // it stays in line until it commits, so a dropped or failed write loses nothing
+        let Some(snapshot) = self.next.borrow().clone() else {
+            return Err("no snapshot to write".to_string());
+        };
+        let res = save_snapshot(key, &snapshot, loaded).await;
         if res.is_ok() {
             self.written.set(snapshot.sequence);
+            self.next
+                .borrow_mut()
+                .take_if(|next| next.sequence == snapshot.sequence);
         }
         *self.failed.borrow_mut() = res.clone().err();
         res
@@ -325,7 +379,7 @@ mod tests {
         use rgbstd::{Amount, ChainNet, Identity, Txid as RgbTxid};
 
         let w = crate::wallet::offline::test_wallet::make_test_wallet();
-        let mut stock = w.rgb_runtime().unwrap().stock;
+        let mut stock = w.rgb_runtime().stock;
         stock
             .import_schema_definition(NonInflatableAsset::schema_definition())
             .expect("import schema");

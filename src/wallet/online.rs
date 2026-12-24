@@ -1658,7 +1658,7 @@ impl Wallet {
         force_witnesses: &[RgbTxid],
     ) -> Result<PreFetchResolver, Error> {
         let candidates: Vec<(RgbTxid, Option<SpvProof>)> = {
-            let runtime = self.rgb_runtime()?;
+            let runtime = self.rgb_runtime();
             let store = runtime.stock.as_store();
             let min_height = NonZeroU32::new(after_height).unwrap_or(NonZeroU32::MIN);
             let mut ids = store.witness_ords_to_refresh(min_height)?;
@@ -2987,7 +2987,7 @@ impl Wallet {
 
         let input_unspents = self.get_input_unspents(&unspents)?;
 
-        let runtime = self.rgb_runtime()?;
+        let runtime = self.rgb_runtime();
 
         Ok((fee_rate_checked, unspents, input_unspents, runtime))
     }
@@ -6688,7 +6688,7 @@ impl Wallet {
             .received_mints
             .contains_key(&self.get_receive_dir(transfer));
         let mut mint_known = checked_mint;
-        let mut runtime = self.rgb_runtime()?;
+        let mut runtime = self.rgb_runtime();
         let consignment = match RgbTransfer::load(&consignment_bytes[..]) {
             Ok(c) => c,
             Err(e) => {
@@ -7876,15 +7876,18 @@ impl Wallet {
             .expect("batch transfer should have a TXID");
         let signed_tx = self.signed_tx(txid)?;
         let fascia = self.transfer_artifacts[txid].fascia()?;
-        let mut runtime = self.rgb_runtime()?;
+        let mut runtime = self.rgb_runtime();
         self._broadcast_signed_tx(signed_tx).await?;
         runtime.consume_fascia(fascia, None)?;
         drop(runtime);
-        self.keep_only_consignments(txid);
         let mut updated_batch_transfer: DbBatchTransferActMod = batch_transfer.clone().into();
         updated_batch_transfer.status = ActiveValue::Set(TransferStatus::WaitingConfirmations);
-        self.database
-            .update_batch_transfer(&mut updated_batch_transfer)
+        let updated = self
+            .database
+            .update_batch_transfer(&mut updated_batch_transfer)?;
+        // a rollback does not restore the artifacts: drop the signed TX only after the update
+        self.keep_only_consignments(txid);
+        Ok(updated)
     }
 
     /// Settle an outgoing batch transfer whose sender proxy can no longer be relied upon to tell
@@ -8029,7 +8032,7 @@ impl Wallet {
             let wasm_resolver = self
                 .prefetch_consignment_witnesses(&valid_consignment, None)
                 .await?;
-            let mut runtime = self.rgb_runtime()?;
+            let mut runtime = self.rgb_runtime();
             runtime.accept_transfer(valid_consignment.clone(), &wasm_resolver)?;
             if asset_schema == AssetSchema::Ifa {
                 let contract_id = valid_consignment.contract_id();
@@ -8395,20 +8398,10 @@ impl Wallet {
         &mut self,
         transfer: &DbBatchTransfer,
         db_data: &mut DbData,
-        filter: &[RefreshFilter],
         skip_sync: bool,
     ) -> Result<Option<DbBatchTransfer>, Error> {
         debug!(self.logger, "Refreshing transfer: {:?}", transfer);
         let incoming = transfer.incoming;
-        if !filter.is_empty() {
-            let requested = RefreshFilter {
-                status: RefreshTransferStatus::try_from(transfer.status).expect("pending status"),
-                incoming,
-            };
-            if !filter.contains(&requested) {
-                return Ok(None);
-            }
-        }
         match transfer.status {
             TransferStatus::WaitingCounterparty => {
                 self._wait_counterparty_async(transfer, db_data, incoming)
@@ -8484,7 +8477,7 @@ impl Wallet {
         let (valid_consignment, _) = self
             ._validate_consignment(&consignment, witness_id, &validation_config)
             .await?;
-        let mut runtime = self.rgb_runtime()?;
+        let mut runtime = self.rgb_runtime();
         let reject_list_source =
             genesis_reject_list_source_validated(asset_schema, &consignment.genesis)?;
         if let Some(source) = &reject_list_source {
@@ -8566,7 +8559,7 @@ impl Wallet {
                 consignment: &consignment,
                 fallback: &chain_resolver,
             };
-            let mut runtime = self.rgb_runtime()?;
+            let mut runtime = self.rgb_runtime();
             runtime.store_secret_seal(GraphSeal::with_blinded_vout(vout, blinding))?;
             let valid_contract = valid_consignment.clone().into_valid_contract();
             let media_digests = self
@@ -8790,24 +8783,33 @@ impl Wallet {
         for transfer in db_data.batch_transfers.clone().into_iter() {
             let mut failure = None;
             let mut updated_status = None;
-            let savepoint = self._transfer_savepoint()?;
-            let writes = crate::abort::writes();
-            let res = self
-                ._refresh_transfer_async(&transfer, &mut db_data, &filter, skip_sync)
-                .await;
-            // an aborted transfer that wrote nothing is restored
-            let res = if crate::abort::fired() && crate::abort::writes() == writes {
-                Err(Error::Aborted)
-            } else {
-                res
-            };
-            match res {
-                Ok(Some(updated_transfer)) => updated_status = Some(updated_transfer.status),
-                Err(e) => {
-                    self._rollback_transfer(savepoint, &e)?;
-                    failure = Some(e);
+            // check the filter first: the savepoint copies the database
+            let wanted = filter.is_empty()
+                || filter.contains(&RefreshFilter {
+                    status: RefreshTransferStatus::try_from(transfer.status)
+                        .expect("pending status"),
+                    incoming: transfer.incoming,
+                });
+            if wanted {
+                let savepoint = self._transfer_savepoint()?;
+                let writes = crate::abort::writes();
+                let res = self
+                    ._refresh_transfer_async(&transfer, &mut db_data, skip_sync)
+                    .await;
+                // an aborted transfer that wrote nothing is restored
+                let res = if crate::abort::fired() && crate::abort::writes() == writes {
+                    Err(Error::Aborted)
+                } else {
+                    res
+                };
+                match res {
+                    Ok(Some(updated_transfer)) => updated_status = Some(updated_transfer.status),
+                    Err(e) => {
+                        self._rollback_transfer(savepoint, &e)?;
+                        failure = Some(e);
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
             refresh_result.insert(
                 transfer.idx,
@@ -8898,7 +8900,7 @@ impl Wallet {
         };
         let savepoint = self._transfer_savepoint()?;
         let refreshed = self
-            ._refresh_transfer_async(batch_transfer, db_data, &[], true)
+            ._refresh_transfer_async(batch_transfer, db_data, true)
             .await;
         let updated_batch_transfer = match refreshed {
             // our own broadcast of an outgoing TX was refused for its fee. An incoming TX may
@@ -10454,7 +10456,7 @@ impl Wallet {
 
         let batch_transfer_idx = if info_contents.donation {
             // Broadcast immediately for donations
-            let mut runtime = self.rgb_runtime()?;
+            let mut runtime = self.rgb_runtime();
             // Save before broadcast: the outputs are then the wallet's own.
             let idx = self
                 ._update_transfers(
@@ -11171,7 +11173,7 @@ impl Wallet {
             .await?;
 
         // the artifacts stay until the stock has the fascia, so a failed sync can be retried
-        let mut runtime = self.rgb_runtime()?;
+        let mut runtime = self.rgb_runtime();
         let tx = self._broadcast_psbt(psbt).await?;
         runtime.consume_fascia(fascia, None)?;
         drop(runtime);
@@ -11515,7 +11517,7 @@ impl Wallet {
 
         // the consignment carries the signed transaction
         fascia.update_witness_tx(tx);
-        let mut runtime = self.rgb_runtime()?;
+        let mut runtime = self.rgb_runtime();
         let mut consignment_bytes = HashMap::new();
         for (asset_id, transfer_info) in &transfer_info_map {
             let contract_id = transfer_info.asset_info.contract_id;
@@ -11844,7 +11846,7 @@ impl Wallet {
             details: s!("mint transition missing from fascia"),
         })?;
         let BridgeLocation::Evm(EvmContract { chain_id, address }) = self
-            .rgb_runtime()?
+            .rgb_runtime()
             .contract_wrapper::<BridgedFungibleAsset>(contract_id)?
             .bridge_location();
         Ok(ReceivedMint {
@@ -12350,7 +12352,7 @@ impl Wallet {
             )
             .await?
         };
-        let mut runtime = self.rgb_runtime()?;
+        let mut runtime = self.rgb_runtime();
         let tx = self._broadcast_signed_tx(tx).await?;
         runtime.consume_fascia(fascia, None)?;
         drop(runtime);
@@ -12552,7 +12554,7 @@ pub(crate) fn fake_esplora(
 #[cfg(test)]
 mod go_online_tests {
     use super::*;
-    use crate::wallet::offline::test_wallet::make_test_wallet;
+    use crate::wallet::offline::test_wallet::{asset_row, make_test_wallet};
 
     const INDEXER_URL: &str = "http://127.0.0.1:1";
     const PROXY_ENDPOINT: &str = "rpc://127.0.0.1:3000/json-rpc";
@@ -12672,16 +12674,12 @@ mod go_online_tests {
 
     #[test]
     fn go_online_checks_db_assets_in_stock() {
-        use crate::database::{ActiveValue, DbAssetActMod};
-
         let mut wallet = make_test_wallet();
         wallet
             .database
-            .set_asset(DbAssetActMod {
-                id: ActiveValue::Set(ContractId::copy_from_slice([9; 32]).unwrap().to_string()),
-                schema: ActiveValue::Set(AssetSchema::Nia),
-                ..crate::wallet::offline::test_wallet::asset_row("")
-            })
+            .set_asset(asset_row(
+                &ContractId::copy_from_slice([9; 32]).unwrap().to_string(),
+            ))
             .unwrap();
         // the regtest genesis hash, so the network check passes
         let url = fake_esplora(|_: &str| {
@@ -13061,7 +13059,7 @@ pub(crate) mod send_end_tests {
     use crate::utils::BROADCAST_TXIDS;
     use crate::wallet::offline::export_contract_tests::asset_colorings;
     use crate::wallet::offline::test_wallet::{
-        add_fake_txos, assert_no_partial_change, make_test_wallet, pending_mint_locks,
+        add_fake_txos, assert_no_partial_change, asset_row, make_test_wallet, pending_mint_locks,
         seed_asset_row, sign_own_inputs, sign_tx, state, state_but_bdk,
     };
     use crate::wallet::rust_only::{AssetColoringInfo, ColoringInfo};
@@ -13626,10 +13624,8 @@ pub(crate) mod send_end_tests {
         wallet
             .database
             .set_asset(DbAssetActMod {
-                id: ActiveValue::Set(s!("asset")),
-                schema: ActiveValue::Set(AssetSchema::Nia),
                 media_idx: ActiveValue::Set(media_idx),
-                ..crate::wallet::offline::test_wallet::asset_row("")
+                ..asset_row("asset")
             })
             .unwrap();
     }
@@ -13720,8 +13716,6 @@ pub(crate) mod send_end_tests {
     // rgb-lib skips only the inputs of a waiting send and checks every existing unspent DB TXO
     #[test]
     fn go_online_skips_only_inputs_of_waiting_sends() {
-        use sea_orm::ConnectionTrait as _;
-
         let url = fake_esplora(|path: &str| match path {
             "/blocks" => ("200 OK", REGTEST_GENESIS_INFO.to_vec()),
             p if p.starts_with("/scripthash/") => ("200 OK", b"[]".to_vec()),
@@ -13757,18 +13751,16 @@ pub(crate) mod send_end_tests {
             .bdk_wallet
             .apply_unconfirmed_txs([(spend.clone(), 1)]);
         assert!(wallet.bdk_wallet.get_tx(spend.compute_txid()).is_some());
-        let idx = seed_batch(
-            &wallet,
-            &txid,
-            TransferStatus::WaitingConfirmations,
-            false,
-            None,
-        );
-        // the RGB stock does not know the seeded asset
-        wallet
+        let idx = wallet
             .database
-            .connection
-            .execute_unprepared("DELETE FROM asset")
+            .set_batch_transfer(DbBatchTransferActMod {
+                created_at: ActiveValue::Set(1),
+                incoming: ActiveValue::Set(false),
+                txid: ActiveValue::Set(Some(txid)),
+                status: ActiveValue::Set(TransferStatus::WaitingConfirmations),
+                min_confirmations: ActiveValue::Set(1),
+                ..Default::default()
+            })
             .unwrap();
 
         assert_eq!(
@@ -15595,7 +15587,7 @@ pub(crate) mod send_end_tests {
         }
         fund_vanilla(&mut wallet, 100_000);
         AssetSchema::Ifa
-            .import_schema_definition(&mut wallet.rgb_runtime().unwrap())
+            .import_schema_definition(&mut wallet.rgb_runtime())
             .unwrap();
         (wallet, online)
     }
@@ -15877,7 +15869,6 @@ pub(crate) mod send_end_tests {
         assert_checked_at_broadcast();
         let ords = wallet
             .rgb_runtime()
-            .unwrap()
             .stock
             .as_store()
             .all_witness_ords()
@@ -15947,7 +15938,6 @@ pub(crate) mod send_end_tests {
         let res = block_on(wallet.burn_end(online, psbt.to_string())).unwrap();
         let ords = wallet
             .rgb_runtime()
-            .unwrap()
             .stock
             .as_store()
             .all_witness_ords()
@@ -16058,7 +16048,7 @@ pub(crate) mod send_end_tests {
         }
         fund_vanilla(&mut wallet, 100_000);
         AssetSchema::Bfa
-            .import_schema_definition(&mut wallet.rgb_runtime().unwrap())
+            .import_schema_definition(&mut wallet.rgb_runtime())
             .unwrap();
         let asset = wallet
             .issue_asset_bfa(
@@ -19070,6 +19060,33 @@ pub(crate) mod send_end_tests {
             );
             c.clean.expect(0).assert();
         }
+    }
+
+    #[test]
+    fn failed_broadcast_update_keeps_signed_tx() {
+        use sea_orm::ConnectionTrait as _;
+
+        let mut c = cancelled_send(true);
+        let raw = bdk_wallet::bitcoin::consensus::serialize(&c.tx);
+        let url = fake_esplora(esplora_route(Some(raw)));
+        use_esplora(&mut c.wallet, url);
+        c.wallet
+            .database
+            .connection
+            .execute_unprepared(
+                "CREATE TRIGGER full BEFORE UPDATE ON batch_transfer \
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+            )
+            .unwrap();
+        let batch = batch_row(&c.wallet, c.idx);
+        let res = block_on(c.wallet.broadcast_batch(&batch));
+        assert!(
+            matches!(&res, Err(Error::Database { details }) if details.contains("disk full")),
+            "{res:?}"
+        );
+        let artifacts = &c.wallet.transfer_artifacts[&c.txid];
+        assert!(artifacts.signed_tx.is_some());
+        assert!(artifacts.fascia.is_some());
     }
 
     // The sender proxy serves an ACK with the signature map `signatures`. The TX is on-chain when
@@ -22572,6 +22589,7 @@ pub(crate) mod send_end_tests {
 #[cfg(test)]
 mod bfa_tests {
     use super::*;
+    use crate::wallet::offline::test_wallet::asset_row;
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -22585,7 +22603,6 @@ mod bfa_tests {
         wallet
             .database
             .set_asset(DbAssetActMod {
-                id: ActiveValue::Set(asset_id.clone()),
                 schema: ActiveValue::Set(AssetSchema::Bfa),
                 ticker: ActiveValue::Set(Some(s!("BFA"))),
                 known_circulating_supply: ActiveValue::Set(None),
@@ -22595,7 +22612,7 @@ mod bfa_tests {
                         address: s!("0x00000000000000000000000000000000000000b1"),
                     },
                 ))),
-                ..crate::wallet::offline::test_wallet::asset_row("")
+                ..asset_row(&asset_id)
             })
             .unwrap();
         let update = |call_body: Option<&str>| {
@@ -22748,10 +22765,9 @@ mod bfa_tests {
             wallet
                 .database
                 .set_asset(DbAssetActMod {
-                    id: ActiveValue::Set(id.clone()),
                     schema: ActiveValue::Set(schema),
                     linked_to_contract: ActiveValue::Set(linked_to),
-                    ..crate::wallet::offline::test_wallet::asset_row("")
+                    ..asset_row(&id)
                 })
                 .unwrap();
         }
@@ -22817,10 +22833,9 @@ mod bfa_tests {
             wallet
                 .database
                 .set_asset(DbAssetActMod {
-                    id: ActiveValue::Set(id.to_string()),
                     schema: ActiveValue::Set(schema),
                     linked_from_contract: ActiveValue::Set(linked_from),
-                    ..crate::wallet::offline::test_wallet::asset_row("")
+                    ..asset_row(&id.to_string())
                 })
                 .unwrap();
         }
@@ -23370,9 +23385,8 @@ mod bfa_tests {
             wallet
                 .database
                 .set_asset(DbAssetActMod {
-                    id: ActiveValue::Set(id.to_string()),
                     schema: ActiveValue::Set(schema),
-                    ..crate::wallet::offline::test_wallet::asset_row("")
+                    ..asset_row(&id.to_string())
                 })
                 .unwrap();
         }
@@ -23441,10 +23455,9 @@ mod bfa_tests {
             wallet
                 .database
                 .set_asset(DbAssetActMod {
-                    id: ActiveValue::Set(id.to_string()),
                     schema: ActiveValue::Set(schema),
                     known_circulating_supply: ActiveValue::Set(supply),
-                    ..crate::wallet::offline::test_wallet::asset_row("")
+                    ..asset_row(&id.to_string())
                 })
                 .unwrap();
         }
@@ -23598,9 +23611,8 @@ mod bfa_tests {
             wallet
                 .database
                 .set_asset(DbAssetActMod {
-                    id: ActiveValue::Set(id.to_string()),
                     schema: ActiveValue::Set(*schema),
-                    ..crate::wallet::offline::test_wallet::asset_row("")
+                    ..asset_row(&id.to_string())
                 })
                 .unwrap();
         }
@@ -24180,7 +24192,6 @@ mod witness_resolution_tests {
         let (indexer, _) = esplora(vec![(history, Chain::Mined(0))], vec![], REGTEST);
         let (w, online) = setup_at(indexer.url());
         w.rgb_runtime()
-            .unwrap()
             .upsert_witness(history, WitnessOrd::Tentative)
             .unwrap();
         let res = block_on(w.update_witnesses(online, 0, vec![])).unwrap();
@@ -24769,7 +24780,6 @@ mod abort_tests {
         // update_witnesses stops before it looks up its candidate
         let witness = RgbTxid::from_str(&"07".repeat(32)).unwrap();
         w.rgb_runtime()
-            .unwrap()
             .upsert_witness(witness, WitnessOrd::Tentative)
             .unwrap();
         let before = state(&w);
