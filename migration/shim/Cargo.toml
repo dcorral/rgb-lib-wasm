@@ -1,0 +1,9 @@
+[package]
+name = "sea-orm-migration"
+version = "2.0.4"
+edition = "2024"
+rust-version = "1.94.0"
+license = "MIT OR Apache-2.0"
+publish = false
+[dependencies]
+sea-orm = { package = "sea-orm-sync", version = "2.0.4", default-features = false, features = ["sync", "macros", "rusqlite", "with-json"] }

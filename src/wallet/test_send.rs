@@ -12,9 +12,7 @@ use super::online::{
 use super::test_bfa::utils::*;
 use super::test_bfa::{funded_wallet, s, send, send_and_settle, settle_both, wallet_data};
 use super::test_receive::new_wallet;
-use crate::database::memory_db::{
-    ActiveValue, DbBatchTransferActMod, DbTransferActMod, DbTxoActMod,
-};
+use crate::database::{ActiveValue, DbBatchTransferActMod, DbTransferActMod, DbTxoActMod};
 use crate::no_wallet::inspection::tests::{
     bump_nonce, commit_to_bundles, fascia_with_bumped_nonce, recommitted, unbalanced_transfer,
 };
@@ -307,7 +305,6 @@ fn balance(wallet: &Wallet, asset_id: &str) -> Balance {
 pub(super) fn witness_ords(wallet: &Wallet) -> BTreeMap<RgbTxid, WitnessOrd> {
     wallet
         .rgb_runtime()
-        .unwrap()
         .stock
         .as_store()
         .all_witness_ords()
@@ -692,6 +689,8 @@ async fn send_enters_the_stock_at_broadcast() {
     let copy = Wallet::new(a.get_wallet_data(), a.get_keys())
         .await
         .unwrap();
+    assert_eq!(state(&copy), state(&a));
+    assert!(copy.operation_details[&txid].unsigned_psbt.is_some());
     assert_eq!(copy.get_reserved_outpoints().unwrap(), inputs);
     end(&mut a, &a_on, signed).await;
     assert_eq!(a.get_reserved_outpoints().unwrap(), inputs);
@@ -1155,7 +1154,7 @@ async fn receive_settles_after_reload() {
             .iter_transfers()
             .unwrap()
             .into_iter()
-            .find(|t| t.incoming && t.recipient_id.as_deref() == Some(&rid))
+            .find(|t| t.recipient_id.as_deref() == Some(&rid))
             .unwrap()
     };
     let mut transfer: DbTransferActMod = row(&r).into();
@@ -2021,7 +2020,7 @@ pub(super) fn proven(consignment: &RgbTransfer) -> HashMap<String, bool> {
 }
 
 fn stored_proof(wallet: &Wallet, txid: &str) -> bool {
-    let runtime = wallet.rgb_runtime().unwrap();
+    let runtime = wallet.rgb_runtime();
     let txid = RgbTxid::from_str(txid).unwrap();
     runtime
         .stock
@@ -2317,7 +2316,6 @@ async fn spv_proofs() {
 
     // update_witnesses resolves a stored witness from the header of its stored proof
     c.rgb_runtime()
-        .unwrap()
         .upsert_witness(witness_1, WitnessOrd::Tentative)
         .unwrap();
     refuse_tx_lookups(&[&txid_1]);
@@ -2337,7 +2335,6 @@ async fn spv_proofs() {
     // store `proof` for txid_1 and make it tentative again with upsert_witness
     let good = c
         .rgb_runtime()
-        .unwrap()
         .stock
         .as_store()
         .witness_spv_proof(witness_1)
@@ -2345,7 +2342,6 @@ async fn spv_proofs() {
         .unwrap();
     let set_proof = |proof: &SpvProof| {
         c.rgb_runtime()
-            .unwrap()
             .stock
             .store_spv_proofs([(witness_1, proof.clone())])
             .unwrap();
@@ -2649,6 +2645,12 @@ async fn send_and_refresh_are_atomic() {
     a.backup("pw").unwrap();
     assert!(!a.backup_info().unwrap());
     let mut before = state(&a);
+    let kept_backup_info = |w: &Wallet| {
+        let mut row = w.database.get_backup_info().unwrap().unwrap();
+        row.last_operation_timestamp.clear();
+        row
+    };
+    let backup_before = kept_backup_info(&a);
     crate::utils::FAULT.with(|f| f.set(Some("send_end")));
     assert_eq!(
         a.send_end(a_on.clone(), signed.clone()).await.err(),
@@ -2660,7 +2662,7 @@ async fn send_and_refresh_are_atomic() {
     // new backup
     let mut after = state(&a);
     for state in [&mut before, &mut after] {
-        state["db"]["backup_info"]["last_operation_timestamp"].take();
+        state["db"]["backup_info"].take();
         let kept = &mut state["transfer_artifacts"][txid.as_str()];
         kept["consignment_bytes"].take();
         kept["signed_tx"].take();
@@ -2673,6 +2675,7 @@ async fn send_and_refresh_are_atomic() {
         }
     }
     assert_eq!(after, before);
+    assert_eq!(kept_backup_info(&a), backup_before);
     assert!(a.backup_info().unwrap());
     let tx = psbt.extract_tx().unwrap();
     assert_eq!(
@@ -2804,7 +2807,8 @@ async fn failed_send_leaves_no_initiated_send() {
     let assert_not_stored = async || {
         let stored = load_snapshot(&key).await.unwrap().unwrap();
         assert!(stored.transfer_artifacts.is_empty());
-        let batches = stored.db.iter_batch_transfers().unwrap();
+        let db = crate::RgbLibDatabase::from_image(&stored.database).unwrap();
+        let batches = db.iter_batch_transfers().unwrap();
         assert!(
             batches
                 .iter()
@@ -3668,7 +3672,7 @@ fn seal_on(outpoint: &Outpoint) -> GraphSeal {
 
 /// Save the seal as a blind receive does.
 fn store_secret_seal(wallet: &Wallet, seal: GraphSeal) {
-    let mut runtime = wallet.rgb_runtime().unwrap();
+    let mut runtime = wallet.rgb_runtime();
     runtime.store_secret_seal(seal).unwrap();
 }
 
@@ -4355,7 +4359,7 @@ async fn out_of_band_ack_broadcasts_once() {
 
     // an out-of-band recipient has no key and no invoice expiration
     for t in a.database.iter_transfers().unwrap() {
-        if !t.incoming && t.recipient_id.as_ref().is_some_and(|id| rids.contains(id)) {
+        if t.recipient_id.as_ref().is_some_and(|id| rids.contains(id)) {
             assert_eq!(t.recipient_pubkey, None);
             assert_eq!(t.invoice_expiration, None);
         }

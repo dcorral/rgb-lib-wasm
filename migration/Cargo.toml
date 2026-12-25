@@ -1,0 +1,20 @@
+[package]
+name = "rgb-lib-migration"
+version = "0.3.0-beta.6"
+authors = [
+    "Zoe Faltibà <zoefaltiba@gmail.com>",
+    "Nicola Busanello <nicola.busanello@gmail.com>",
+]
+edition = "2024"
+rust-version = "1.94.0"
+
+repository = "https://github.com/RGB-Tools/rgb-lib"
+license = "MIT"
+description = "RGB wallet library migrations"
+
+[lib]
+name = "rgb_lib_migration"
+path = "src/lib.rs"
+
+[dependencies]
+sea-orm-migration = { path = "shim" }

@@ -15,7 +15,9 @@
 //! RGB asset operations.
 //!
 //! ## Database
-//! An in-memory database with IndexedDB persistence is used for data storage.
+//! Wallet, RGB and BDK data are in one in-memory SQLite database with the schema of rgb-lib.
+//! IndexedDB keeps the bytes of the database. A wallet saved as JSON by an earlier version is
+//! refused and stays unchanged.
 //!
 //! ## Api
 //! RGB asset transfers require the exchange of off-chain data in the form of consignment or media
@@ -103,7 +105,7 @@ use std::{
     collections::hash_map::Entry,
 };
 
-use crate::database::{memory_db::ActiveValue, rgb_store::MemRgbStore};
+use crate::database::{ActiveValue, BdkPersister, RgbLibDatabase, rgb::RgbDb};
 #[cfg(all(test, target_arch = "wasm32"))]
 use crate::keys::generate_keys;
 #[cfg(test)]
@@ -135,7 +137,7 @@ use bdk_wallet::{
         psbt::{ExtractTxError, Psbt},
         secp256k1::Secp256k1,
     },
-    chain::{CanonicalizationParams, ChainPosition, Merge},
+    chain::{CanonicalizationParams, ChainPosition},
     descriptor::{IntoWalletDescriptor, Segwitv0},
     keys::{
         DerivableKey, DescriptorKey,
@@ -246,11 +248,12 @@ use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 use zeroize::Zeroizing;
 
 use crate::database::{
-    DbAsset, DbAssetActMod, DbAssetTransfer, DbAssetTransferActMod, DbBackupInfo, DbBatchTransfer,
-    DbBatchTransferActMod, DbColoring, DbColoringActMod, DbInvoice, DbInvoiceActMod, DbMedia,
-    DbMediaActMod, DbPendingWitnessScriptActMod, DbReservedTxo, DbToken, DbTokenActMod,
-    DbTokenMedia, DbTokenMediaActMod, DbTransfer, DbTransferActMod, DbTransferTransportEndpoint,
-    DbTransferTransportEndpointActMod, DbTransportEndpoint, DbTransportEndpointActMod, DbTxo,
+    DbAsset, DbAssetActMod, DbAssetTransfer, DbAssetTransferActMod, DbBackupInfo,
+    DbBackupInfoActMod, DbBatchTransfer, DbBatchTransferActMod, DbColoring, DbColoringActMod,
+    DbInvoice, DbInvoiceActMod, DbMedia, DbMediaActMod, DbPendingWitnessScriptActMod,
+    DbReservedTxo, DbToken, DbTokenActMod, DbTokenMedia, DbTokenMediaActMod, DbTransfer,
+    DbTransferActMod, DbTransferTransportEndpoint, DbTransferTransportEndpointActMod,
+    DbTransportEndpoint, DbTransportEndpointActMod, DbTxo,
 };
 #[cfg(feature = "esplora")]
 use crate::database::{DbTxoActMod, DbWalletTransactionActMod};

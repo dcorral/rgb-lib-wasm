@@ -1,6 +1,7 @@
 //! WASM backup: encrypt/decrypt wallet state to/from bytes.
 
 use amplify::s;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chacha20poly1305::{Key, KeyInit, XChaCha20Poly1305, XNonce, aead::Aead};
 use scrypt::{Params, phc::Salt, scrypt};
 use serde::{Deserialize, Serialize};
@@ -58,14 +59,14 @@ pub(crate) struct BackupPubData {
 /// The serializable wallet state that gets encrypted.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct WalletBackupPayload {
-    pub(crate) db: crate::database::memory_db::InMemoryDb,
-    pub(crate) bdk_changeset: Option<bdk_wallet::ChangeSet>,
-    /// Encoded RGB store, base64
-    pub(crate) rgb_store: String,
+    /// Bytes of the wallet database, base64
+    pub(crate) database: String,
     /// Artifacts of RGB operations, and the consignments of ended ones, keyed by TXID.
     #[serde(default)]
     pub(crate) transfer_artifacts:
         std::collections::HashMap<String, crate::wallet::TransferArtifacts>,
+    /// Details of outgoing RGB operations, keyed by TXID.
+    pub(crate) operation_details: std::collections::HashMap<String, super::OperationDetails>,
     pub(crate) received_consignments: std::collections::HashMap<String, Vec<u8>>,
     pub(crate) received_consignment_meta:
         std::collections::HashMap<String, super::ReceivedConsignmentMeta>,
@@ -200,7 +201,7 @@ impl super::Wallet {
                 Ok(bytes)
             }
             Err(e) => {
-                self.database.replace_backup_info(prev);
+                self.database.replace_backup_info(prev)?;
                 Err(e)
             }
         }
@@ -211,17 +212,16 @@ impl super::Wallet {
         if payload.manifest.bitcoin_network != self.wallet_data.bitcoin_network {
             return Err(Error::BitcoinNetworkMismatch);
         }
-        // Without a BDK changeset the restore skips the descriptor check.
-        if payload.bdk_changeset.is_none() && self.bdk_database.get_data().is_some() {
-            return Err(Error::InvalidBackup);
-        }
+        let database = STANDARD
+            .decode(&payload.database)
+            .map_err(|_| Error::InvalidBackup)?;
 
         let snapshot = super::idb_store::WalletSnapshot {
             writer: 0,
             sequence: 0,
-            db: payload.db,
-            bdk_changeset: payload.bdk_changeset,
+            database,
             transfer_artifacts: payload.transfer_artifacts,
+            operation_details: payload.operation_details,
             received_consignments: payload.received_consignments,
             received_consignment_meta: payload.received_consignment_meta,
             received_unsafe_txids: payload.received_unsafe_txids,
@@ -229,11 +229,14 @@ impl super::Wallet {
             received_mints: payload.received_mints,
             pending_mint_locks: payload.pending_mint_locks,
             media: payload.media,
-            rgb_store: payload.rgb_store,
             manifest: payload.manifest,
             backup_versions: self.backup_versions.borrow().clone(),
         };
-        self.restore_from_snapshot(snapshot)
+        self.restore_from_snapshot(snapshot).map_err(|e| match e {
+            // an unreadable database, or one with no BDK data
+            Error::Database { .. } => Error::InvalidBackup,
+            e => e,
+        })
     }
 
     /// Returns true if the wallet has been modified since the last backup.
@@ -399,7 +402,7 @@ impl super::Wallet {
             }
             Err(e) => {
                 *self.last_vss_backup_error.borrow_mut() = Some(e.clone());
-                self.database.replace_backup_info(prev);
+                self.database.replace_backup_info(prev)?;
             }
         }
         self.flush().await?;
@@ -466,23 +469,10 @@ impl super::Wallet {
 
     /// Serialize the wallet state to JSON bytes (shared by local backup and VSS).
     fn serialize_backup_payload(&self) -> Result<Vec<u8>, Error> {
-        let stock_ref = self.rgb_stock.borrow();
-        let stock = stock_ref.as_ref().ok_or_else(|| Error::Internal {
-            details: s!("RGB stock is currently in use (runtime active)"),
-        })?;
-
-        let rgb_store =
-            super::idb_store::serialize_stock(stock).ok_or_else(|| Error::Internal {
-                details: s!("failed to serialize RGB stock"),
-            })?;
-
-        drop(stock_ref);
-
         let payload = WalletBackupPayload {
-            db: self.database.as_ref().clone(),
-            bdk_changeset: self.bdk_database.get_data().clone(),
-            rgb_store,
+            database: STANDARD.encode(self.database.image()?),
             transfer_artifacts: self.transfer_artifacts.clone(),
+            operation_details: self.saved_operation_details()?,
             received_consignments: self.received_consignments.clone(),
             received_consignment_meta: self.received_consignment_meta.clone(),
             received_unsafe_txids: self.received_unsafe_txids.clone(),
@@ -615,7 +605,7 @@ mod tests {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn backup_info_compares_integer_timestamps() {
-        use crate::database::memory_db::{ActiveValue, DbBackupInfoActMod};
+        use crate::database::{ActiveValue, DbBackupInfoActMod};
         use crate::wallet::offline::test_wallet::make_test_wallet;
 
         let wallet = make_test_wallet();
@@ -630,6 +620,7 @@ mod tests {
         wallet
             .database
             .update_backup_info(&mut DbBackupInfoActMod {
+                idx: ActiveValue::Unchanged(info.idx),
                 last_backup_timestamp: ActiveValue::Set(s!("9")),
                 last_operation_timestamp: ActiveValue::Set(s!("10")),
                 ..Default::default()
@@ -661,7 +652,7 @@ mod tests {
         sender_proxy: &str,
     ) -> i32 {
         use crate::database::enums::{AssetSchema, TransferStatus};
-        use crate::database::memory_db::{
+        use crate::database::{
             ActiveValue, DbAssetActMod, DbAssetTransferActMod, DbBatchTransferActMod,
             DbTransferActMod,
         };
@@ -669,11 +660,13 @@ mod tests {
         let batch_idx = wallet
             .database
             .set_batch_transfer(DbBatchTransferActMod {
+                created_at: ActiveValue::Set(1),
+                incoming: ActiveValue::Set(false),
                 txid: ActiveValue::Set(Some(txid.to_string())),
                 status: ActiveValue::Set(TransferStatus::WaitingCounterparty),
                 expiration: ActiveValue::Set(Some(i64::MAX)),
                 min_confirmations: ActiveValue::Set(1),
-                operation_secret_key: ActiveValue::Set(Some(vec![7; 32])),
+                operation_secret_key: ActiveValue::Set(Some(vec![7; 32].into())),
                 ..Default::default()
             })
             .unwrap();
@@ -705,7 +698,6 @@ mod tests {
             .database
             .set_transfer(DbTransferActMod {
                 asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
-                incoming: ActiveValue::Set(false),
                 recipient_id: ActiveValue::Set(Some(s!("recipient"))),
                 ack: ActiveValue::Set(Some(true)),
                 proxy_transfer_id: ActiveValue::Set(Some(s!("transfer"))),
@@ -728,7 +720,7 @@ mod tests {
         bytes: Vec<u8>,
     ) {
         use crate::database::enums::{AssetSchema, TransferStatus};
-        use crate::database::memory_db::{
+        use crate::database::{
             ActiveValue, DbAssetActMod, DbAssetTransferActMod, DbBatchTransferActMod,
             DbTransferActMod,
         };
@@ -737,6 +729,8 @@ mod tests {
         let batch_idx = wallet
             .database
             .set_batch_transfer(DbBatchTransferActMod {
+                created_at: ActiveValue::Set(1),
+                incoming: ActiveValue::Set(false),
                 txid: ActiveValue::Set(Some(txid.to_string())),
                 status: ActiveValue::Set(TransferStatus::Settled),
                 expiration: ActiveValue::Set(Some(i64::MAX)),
@@ -771,7 +765,6 @@ mod tests {
             .database
             .set_transfer(DbTransferActMod {
                 asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
-                incoming: ActiveValue::Set(false),
                 ..Default::default()
             })
             .unwrap();
@@ -831,7 +824,6 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn refresh_after_restore_backup_reads_signed_tx_impl(asset_id: Option<&str>) {
         use crate::keys::generate_keys;
-        use crate::utils::MemStock;
         use crate::wallet::Online;
         use crate::wallet::offline::TransferArtifacts;
         use crate::wallet::offline::test_wallet::make_test_wallet_with_keys;
@@ -846,7 +838,6 @@ mod tests {
         );
 
         let mut sender = make_test_wallet_with_keys(keys.clone());
-        *sender.rgb_stock.borrow_mut() = Some(MemStock::default());
         let (proxy, _mock) = ack_proxy();
         let batch_idx = seed_acknowledged_transfer(&mut sender, &txid, asset_id, &proxy.url());
         // The stored TX is a sentinel: refresh rejects it only after it reads it back.
@@ -1005,7 +996,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn refresh_skips_and_fail_transfers_fails_expired_initiated_sends() {
         use crate::database::enums::TransferStatus;
-        use crate::database::memory_db::{ActiveValue, DbBatchTransferActMod};
+        use crate::database::{ActiveValue, DbBatchTransferActMod};
         use crate::wallet::offline::TransferArtifacts;
         use crate::wallet::offline::test_wallet::make_test_wallet;
         use crate::wallet::online::{OnlineData, RefreshFilter, RefreshTransferStatus};
@@ -1093,7 +1084,6 @@ mod tests {
         // restore_from_store uses restore_payload, so this covers the VSS path.
         use crate::BTreeSet;
         use crate::keys::generate_keys;
-        use crate::utils::MemStock;
         use crate::wallet::offline::ReceivedConsignmentMeta;
         use crate::wallet::offline::TransferArtifacts;
         use crate::wallet::offline::test_wallet::make_test_wallet_with_keys;
@@ -1105,7 +1095,6 @@ mod tests {
         );
 
         let mut sender = make_test_wallet_with_keys(keys.clone());
-        *sender.rgb_stock.borrow_mut() = Some(MemStock::default());
         sender.transfer_artifacts.insert(
             txid.clone(),
             TransferArtifacts {
@@ -1183,12 +1172,10 @@ mod tests {
     #[cfg(feature = "esplora")]
     #[cfg(not(target_arch = "wasm32"))]
     fn wallet_with_transfer(keys: crate::keys::Keys) -> crate::wallet::Wallet {
-        use crate::utils::MemStock;
         use crate::wallet::offline::TransferArtifacts;
         use crate::wallet::offline::test_wallet::make_test_wallet_with_keys;
 
         let mut wallet = make_test_wallet_with_keys(keys);
-        *wallet.rgb_stock.borrow_mut() = Some(MemStock::default());
         seed_acknowledged_transfer(
             &mut wallet,
             &"3".repeat(64),
@@ -1210,11 +1197,9 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn backup_payload_of(keys: crate::wallet::SinglesigKeys) -> WalletBackupPayload {
-        use crate::utils::MemStock;
         use crate::wallet::offline::test_wallet::make_test_wallet_with_singlesig_keys;
 
         let source = make_test_wallet_with_singlesig_keys(keys);
-        *source.rgb_stock.borrow_mut() = Some(MemStock::default());
         serde_json::from_slice(&source.serialize_backup_payload().unwrap()).unwrap()
     }
 
@@ -1240,16 +1225,20 @@ mod tests {
     #[cfg(feature = "esplora")]
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
-    fn failed_restore_with_bad_rgb_store_keeps_wallet() {
+    fn failed_restore_with_bad_database_keeps_wallet() {
         let keys = crate::keys::generate_keys(
             crate::BitcoinNetwork::Regtest,
             crate::WitnessVersion::Taproot,
         );
         let mut wallet = wallet_with_transfer(keys.clone());
         let mut payload = backup_payload_of(crate::wallet::SinglesigKeys::from_keys(&keys, None));
-        payload.rgb_store = s!("not base64!");
-
-        assert_failed_restore_keeps_wallet(&mut wallet, &payload);
+        // the last one has no BDK data
+        let empty = STANDARD.encode(crate::RgbLibDatabase::new().unwrap().image().unwrap());
+        for bad in ["not base64!", "bm90IGEgZGF0YWJhc2U=", &empty] {
+            payload.database = bad.to_string();
+            let err = assert_failed_restore_keeps_wallet(&mut wallet, &payload);
+            assert_eq!(err, Error::InvalidBackup);
+        }
     }
 
     #[cfg(feature = "esplora")]
@@ -1262,18 +1251,13 @@ mod tests {
             crate::BitcoinNetwork::Regtest,
             crate::WitnessVersion::Taproot,
         ));
-        let mut payload = backup_payload_of(crate::wallet::SinglesigKeys::from_keys(
+        let payload = backup_payload_of(crate::wallet::SinglesigKeys::from_keys(
             &generate_keys(
                 crate::BitcoinNetwork::Regtest,
                 crate::WitnessVersion::Taproot,
             ),
             None,
         ));
-        assert!(payload.bdk_changeset.is_some());
-
-        assert_failed_restore_keeps_wallet(&mut wallet, &payload);
-
-        payload.bdk_changeset = None;
         assert_failed_restore_keeps_wallet(&mut wallet, &payload);
     }
 
@@ -1377,14 +1361,12 @@ mod tests {
         network: crate::BitcoinNetwork,
         store: &MemKvStore,
     ) -> crate::wallet::Wallet {
-        use crate::utils::MemStock;
         use crate::wallet::offline::test_wallet::make_test_wallet_on_network;
 
         let mut wallet = make_test_wallet_on_network(
             crate::wallet::SinglesigKeys::from_keys(keys, None),
             network,
         );
-        *wallet.rgb_stock.borrow_mut() = Some(MemStock::default());
         wallet.configure_backup_store(
             Box::new(store.clone()),
             "mem",
@@ -1468,10 +1450,7 @@ mod tests {
     }
     // Upload once, then move the stored version, so that the store rejects the next write.
     #[cfg(not(target_arch = "wasm32"))]
-    fn wallet_after_upload() -> (
-        crate::wallet::Wallet,
-        crate::database::memory_db::DbBackupInfo,
-    ) {
+    fn wallet_after_upload() -> (crate::wallet::Wallet, crate::database::DbBackupInfo) {
         use crate::block_on;
 
         let keys = crate::keys::generate_keys(
@@ -1522,7 +1501,6 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn failed_backup_keeps_last_backup_record() {
         use crate::block_on;
-        use crate::utils::MemStock;
         use crate::wallet::offline::test_wallet::make_test_wallet;
 
         let keys = crate::keys::generate_keys(
@@ -1533,25 +1511,28 @@ mod tests {
 
         // local, after a good backup
         let w = make_test_wallet();
-        *w.rgb_stock.borrow_mut() = Some(MemStock::default());
         w.backup("pw").unwrap();
         let done = w.database.get_backup_info().unwrap();
-        *w.rgb_stock.borrow_mut() = None;
+        let open = w.database.begin().unwrap(); // no copy of the database in a transaction
         assert!(w.backup("pw").is_err());
+        open.commit().unwrap();
         assert_eq!(w.database.get_backup_info().unwrap(), done);
         assert!(!w.backup_info().unwrap());
 
         // local, never backed up
         let w = make_test_wallet();
+        let open = w.database.begin().unwrap();
         assert!(w.backup("pw").is_err());
+        open.commit().unwrap();
         assert!(w.database.get_backup_info().unwrap().is_none());
 
         // VSS, after a good upload
         let w = wallet_on(&keys, regtest, &MemKvStore::default());
         block_on(w.backup_to_store()).unwrap();
         let done = w.database.get_backup_info().unwrap();
-        *w.rgb_stock.borrow_mut() = None;
+        let open = w.database.begin().unwrap();
         assert!(block_on(w.backup_to_store()).is_err());
+        open.commit().unwrap();
         assert_eq!(w.database.get_backup_info().unwrap(), done);
         assert!(!w.backup_info().unwrap());
     }

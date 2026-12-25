@@ -5,7 +5,6 @@
 pub(crate) mod backup;
 pub mod backup_store;
 pub(crate) mod idb_store;
-pub(crate) mod memory_store;
 pub(crate) mod offline;
 #[cfg(feature = "esplora")]
 pub(crate) mod online;

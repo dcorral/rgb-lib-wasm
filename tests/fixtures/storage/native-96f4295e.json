@@ -1,0 +1,41 @@
+{
+  "mnemonic": "pulse upper sauce unhappy obvious tattoo amused bomb jewel loop method onion",
+  "asset_id": "rgb:qRSm7zmF-VeSTLyc-7gRDK~j-ZTjGxAv-WbqGYrl-Bkq6KC0",
+  "asset_balance": [
+    900,
+    850,
+    0
+  ],
+  "btc_balance": [
+    [
+      9995433,
+      9995433,
+      9995433
+    ],
+    [
+      3691,
+      3691,
+      3691
+    ]
+  ],
+  "transfers": [
+    "1 Issuance Settled None [Fungible(1000)] None None",
+    "2 Send Settled Some(Fungible(100)) [Fungible(900)] Some(\"f6aa2c63ecc808c5db85b177a2c5e8f9f2df5e1e2513906be819bfeabbfeb094\") Some(\"bcrt:utxob:lxGvsbv9-OM8gmOR-Wvc0aWy-ReXBAEJ-qUrkkh~-KLFI4cT-esrI7\")",
+    "3 Send WaitingCounterparty Some(Fungible(50)) [Fungible(850)] Some(\"d4ee400c5196f4b0518ccbf89db6190c318dc1b3b67882e8256b571ae78ae287\") Some(\"bcrt:wvout:BZVn6D~D-NLx9AM6-zXZKQA9-gMkpLtu-VuoKI5D-6OqBotj-eLf~~ww\")",
+    "4 ReceiveBlind Failed Some(Fungible(5)) [] None Some(\"bcrt:utxob:yhfo85at-KY4geiK-uiTQ8o~-4stjOH0-rmmC0_D-9lxjkR6-p3d1~\")",
+    "5 ReceiveBlind WaitingCounterparty Some(Fungible(7)) [] None Some(\"bcrt:utxob:thBLVyMF-zXxQifU-KC0~i7i-39sggPt-iUFvtA_-4CH0Nu9-CQEBj\")"
+  ],
+  "unspents": [
+    "40fb26a46e24542247c604c9977335ea3ac2a8cd22374f1894fb61bce5c65756:0 9995433 false [] 0",
+    "40fb26a46e24542247c604c9977335ea3ac2a8cd22374f1894fb61bce5c65756:2 1000 true [\"Some(\\\"rgb:qRSm7zmF-VeSTLyc-7gRDK~j-ZTjGxAv-WbqGYrl-Bkq6KC0\\\") Fungible(850) false\"] 0",
+    "40fb26a46e24542247c604c9977335ea3ac2a8cd22374f1894fb61bce5c65756:3 1000 true [] 1",
+    "40fb26a46e24542247c604c9977335ea3ac2a8cd22374f1894fb61bce5c65756:4 1000 true [] 0",
+    "f6aa2c63ecc808c5db85b177a2c5e8f9f2df5e1e2513906be819bfeabbfeb094:1 691 true [\"Some(\\\"rgb:qRSm7zmF-VeSTLyc-7gRDK~j-ZTjGxAv-WbqGYrl-Bkq6KC0\\\") Fungible(900) true\"] 0"
+  ],
+  "transactions": [
+    "40fb26a46e24542247c604c9977335ea3ac2a8cd22374f1894fb61bce5c65756 CreateUtxos 9999433 10000000 567 Some(6898)",
+    "8bbb72438c766fa754cd93ad10207d8154a8adff80796379c5a43122044a3e3d Incoming 10000000 0 158 Some(6896)",
+    "f6aa2c63ecc808c5db85b177a2c5e8f9f2df5e1e2513906be819bfeabbfeb094 RgbSend 691 1000 309 Some(6900)"
+  ],
+  "next_address": "bcrt1pkw3xszphsjuyaxce3xzvggel36ysvnh9ujgsuzrf3mm5a3tx2guscj0qym"
+}

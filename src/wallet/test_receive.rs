@@ -13,7 +13,7 @@ use super::test_bfa::funded_wallet;
 use super::test_bfa::utils::*;
 use super::test_invoice_reuse::reusable_receive;
 use super::test_send::{ResetMocks, park_on_safe_height, send_out_of_band, test_media};
-use crate::database::memory_db::{ActiveValue, DbBatchTransferActMod};
+use crate::database::{ActiveValue, DbBatchTransferActMod};
 use crate::utils::BROADCAST_TXIDS;
 use bdk_wallet::KeychainKind;
 use rgb_lib_wasm::bitcoin::psbt::Psbt;
@@ -1407,7 +1407,7 @@ async fn out_of_band_donation_skips_amount_policy() {
     }
 }
 
-fn set_expiration(wallet: &Wallet, idx: i32, expiration: i64) {
+pub(super) fn set_expiration(wallet: &Wallet, idx: i32, expiration: i64) {
     let mut batch = DbBatchTransferActMod {
         idx: ActiveValue::Set(idx),
         expiration: ActiveValue::Set(Some(expiration)),

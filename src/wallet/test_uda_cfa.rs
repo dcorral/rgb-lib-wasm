@@ -166,7 +166,6 @@ async fn media_from_bytes() {
 fn stock_schema_ids(wallet: &Wallet) -> HashSet<SchemaId> {
     wallet
         .rgb_runtime()
-        .unwrap()
         .schemata()
         .unwrap()
         .into_iter()
@@ -266,7 +265,7 @@ fn stock_ids(w: &Wallet) -> Vec<rgbstd::ContractId> {
 }
 
 fn db_json(w: &Wallet) -> String {
-    serde_json::to_string(&*w.database).unwrap()
+    serde_json::to_string(&w.database.dump()).unwrap()
 }
 
 async fn stored_media(w: &Wallet, digest: &str) -> bool {
@@ -347,7 +346,6 @@ async fn issue_cfa_success() {
     let cid = rgbstd::ContractId::from_str(&asset.asset_id).unwrap();
     let terms = w
         .rgb_runtime()
-        .unwrap()
         .contract_wrapper::<schemata::CollectibleFungibleAsset>(cid)
         .unwrap()
         .contract_terms();
@@ -612,7 +610,6 @@ async fn issue_uda_success() {
     let cid = rgbstd::ContractId::from_str(&bare.asset_id).unwrap();
     let allocations: Vec<rgbstd::Allocation> = w
         .rgb_runtime()
-        .unwrap()
         .contract_wrapper::<schemata::UniqueDigitalAsset>(cid)
         .unwrap()
         .allocations(rgbstd::contract::FilterIncludeAll)
@@ -1291,7 +1288,6 @@ async fn send_received_uda_success() {
     let cid = rgbstd::ContractId::from_str(&uda).unwrap();
     let allocations: Vec<rgbstd::Allocation> = c
         .rgb_runtime()
-        .unwrap()
         .contract_wrapper::<schemata::UniqueDigitalAsset>(cid)
         .unwrap()
         .allocations(rgbstd::contract::FilterIncludeAll)
@@ -1434,20 +1430,20 @@ async fn send_nia_cfa_one_batch() {
     assert!(rcv_ats.iter().all(|at| at.asset_id.is_none()));
 
     // no ACK before refresh
-    let ack = |w: &Wallet, id: &str, incoming: bool| {
+    let ack = |w: &Wallet, id: &str| {
         w.database
             .iter_transfers()
             .unwrap()
             .into_iter()
-            .find(|t| t.incoming == incoming && t.recipient_id.as_deref() == Some(id))
+            .find(|t| t.recipient_id.as_deref() == Some(id))
             .unwrap()
             .ack
     };
     for (_, id, _) in sent {
         let r = super::test_bfa::utils::transfer_of(&b, id);
         assert_eq!(r.status, TransferStatus::WaitingCounterparty);
-        assert_eq!(ack(&b, id, true), None);
-        assert_eq!(ack(&a, id, false), None);
+        assert_eq!(ack(&b, id), None);
+        assert_eq!(ack(&a, id), None);
     }
     assert!(
         sends
@@ -1478,7 +1474,7 @@ async fn send_nia_cfa_one_batch() {
             .unwrap();
         assert_eq!(s.status, TransferStatus::WaitingConfirmations);
         assert_eq!(s.requested_assignment, Some(Assignment::Fungible(amount)));
-        assert_eq!(ack(&a, id, false), Some(true));
+        assert_eq!(ack(&a, id), Some(true));
         assert_eq!(
             b.get_asset_balance(asset_id.to_string()).unwrap(),
             balance(0, amount, 0)
@@ -1650,7 +1646,7 @@ async fn proxy_media_case(
 // rgb-lib uda_with_media: terms media and token media reach each hop
 #[wasm_bindgen_test]
 async fn uda_with_terms_media() {
-    use crate::database::memory_db::{ActiveValue, DbAssetActMod};
+    use crate::database::{ActiveValue, DbAssetActMod};
     let _reset = super::test_send::ResetMocks;
     let (mut a, a_on) = funded_wallet(uda_cfa_data(), 3).await;
     let (mut b, b_on) = funded_wallet(uda_cfa_data(), 3).await;

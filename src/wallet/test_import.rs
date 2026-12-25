@@ -803,7 +803,7 @@ fn assert_received(
     opid: OpId,
     assignment: Assignment,
 ) {
-    let runtime = w.rgb_runtime().unwrap();
+    let runtime = w.rgb_runtime();
     let seal = GraphSeal::with_blinded_vout(vout, 777);
     assert_eq!(
         runtime

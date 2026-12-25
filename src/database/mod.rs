@@ -1,17 +1,36 @@
-pub(crate) mod memory_db;
-pub(crate) mod rgb_store;
+mod bdk;
+pub(crate) mod db;
+#[allow(dead_code, unused_imports)]
+pub(crate) mod entities;
+pub(crate) mod rgb;
 
 use super::*;
 
-#[cfg(all(test, target_arch = "wasm32"))]
-pub(crate) use crate::database::memory_db::DbWalletTransaction;
-pub(crate) use crate::database::memory_db::{
-    ActiveValue, DbAsset, DbAssetActMod, DbAssetTransfer, DbAssetTransferActMod, DbBackupInfo,
-    DbBatchTransfer, DbBatchTransferActMod, DbColoring, DbColoringActMod, DbInvoice,
-    DbInvoiceActMod, DbMedia, DbMediaActMod, DbPendingWitnessScriptActMod, DbReservedTxo, DbToken,
-    DbTokenActMod, DbTokenMedia, DbTokenMediaActMod, DbTransfer, DbTransferActMod,
-    DbTransferTransportEndpoint, DbTransferTransportEndpointActMod, DbTransportEndpoint,
-    DbTransportEndpointActMod, DbTxo, DbTxoActMod, DbWalletTransactionActMod,
+pub(crate) use bdk::BdkPersister;
+pub(crate) use db::RgbLibDatabase;
+pub(crate) use sea_orm::ActiveValue;
+
+pub(crate) use entities::{
+    asset::{ActiveModel as DbAssetActMod, Model as DbAsset},
+    asset_transfer::{ActiveModel as DbAssetTransferActMod, Model as DbAssetTransfer},
+    backup_info::{ActiveModel as DbBackupInfoActMod, Model as DbBackupInfo},
+    batch_transfer::{ActiveModel as DbBatchTransferActMod, Model as DbBatchTransfer},
+    coloring::{ActiveModel as DbColoringActMod, Model as DbColoring},
+    invoice::{ActiveModel as DbInvoiceActMod, Model as DbInvoice},
+    media::{ActiveModel as DbMediaActMod, Model as DbMedia},
+    pending_witness_script::{
+        ActiveModel as DbPendingWitnessScriptActMod, Model as DbPendingWitnessScript,
+    },
+    reserved_txo::Model as DbReservedTxo,
+    token::{ActiveModel as DbTokenActMod, Model as DbToken},
+    token_media::{ActiveModel as DbTokenMediaActMod, Model as DbTokenMedia},
+    transfer::{ActiveModel as DbTransferActMod, Model as DbTransfer},
+    transfer_transport_endpoint::{
+        ActiveModel as DbTransferTransportEndpointActMod, Model as DbTransferTransportEndpoint,
+    },
+    transport_endpoint::{ActiveModel as DbTransportEndpointActMod, Model as DbTransportEndpoint},
+    txo::{ActiveModel as DbTxoActMod, Model as DbTxo},
+    wallet_transaction::{ActiveModel as DbWalletTransactionActMod, Model as DbWalletTransaction},
 };
 
 #[derive(Clone, Debug)]
@@ -21,23 +40,6 @@ pub(crate) struct DbAssetTransferData {
 }
 
 impl DbBatchTransfer {
-    #[cfg_attr(not(feature = "esplora"), allow(dead_code))]
-    pub(crate) fn incoming(
-        &self,
-        asset_transfers: &[DbAssetTransfer],
-        transfers: &[DbTransfer],
-    ) -> Result<bool, Error> {
-        let asset_transfer_ids: Vec<i32> = asset_transfers
-            .iter()
-            .filter(|t| t.batch_transfer_idx == self.idx)
-            .map(|t| t.idx)
-            .collect();
-        Ok(transfers
-            .iter()
-            .filter(|t| asset_transfer_ids.contains(&t.asset_transfer_idx))
-            .all(|t| t.incoming))
-    }
-
     pub(crate) fn get_asset_transfers(
         &self,
         asset_transfers: &[DbAssetTransfer],
@@ -295,6 +297,7 @@ pub(crate) struct TransferData {
     pub(crate) updated_at: i64,
     pub(crate) expiration: Option<i64>,
     pub(crate) psbt: Option<Vec<u8>>,
+    pub(crate) burn_reason: Option<String>,
 }
 
 pub(crate) mod enums;

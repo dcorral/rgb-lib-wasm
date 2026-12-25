@@ -30,7 +30,7 @@ pub type AssetBeneficiariesMap = BTreeMap<ContractId, Vec<BuilderSeal<GraphSeal>
 impl Wallet {
     /// Return all contract IDs currently held in the RGB stock.
     pub(crate) fn rgb_contract_ids(&self) -> Result<Vec<ContractId>, Error> {
-        let runtime = self.rgb_runtime()?;
+        let runtime = self.rgb_runtime();
         Ok(runtime
             .contracts()?
             .into_iter()
@@ -77,7 +77,7 @@ impl Wallet {
             })?;
         }
 
-        let runtime = self.rgb_runtime()?;
+        let runtime = self.rgb_runtime();
 
         let prev_outputs = psbt
             .unsigned_tx
@@ -238,9 +238,8 @@ impl Wallet {
 
         let witness_txid = psbt.get_txid();
 
-        // declare before the runtime: the runtime must hand its stock back first
-        let mut rollback = self.rollback_on_drop(self.shared_checkpoint("color_psbt_and_consume"));
-        let mut runtime = self.rgb_runtime()?;
+        let rollback = self.rollback_on_drop(self.shared_checkpoint("color_psbt_and_consume")?);
+        let mut runtime = self.rgb_runtime();
         runtime.consume_fascia(fascia, None)?;
         fault_point("color_psbt_and_consume")?;
 
@@ -273,13 +272,10 @@ impl Wallet {
         }
         drop(runtime);
         // a dropped save may have committed, so it keeps the state
-        let cp = rollback.cp.take();
-        if let Err(e) = self.flush().await {
-            if let Some(cp) = cp {
-                self.rollback_shared(cp);
-            }
-            return Err(e);
-        }
+        let cp = rollback.disarm();
+        self.flush()
+            .await
+            .map_err(|e| self.rollback_shared(cp, e))?;
 
         info!(self.logger, "Color PSBT and consume completed");
         Ok(transfers)
@@ -295,11 +291,11 @@ impl Wallet {
         witness_ord: Option<WitnessOrd>,
     ) -> Result<(), Error> {
         info!(self.logger, "Consuming fascia...");
-        let cp = self.shared_checkpoint("consume_fascia");
-        self.rgb_runtime()?.consume_fascia(fascia, witness_ord)?;
+        let cp = self.shared_checkpoint("consume_fascia")?;
+        self.rgb_runtime().consume_fascia(fascia, witness_ord)?;
         self.flush()
             .await
-            .inspect_err(|_| self.rollback_shared(cp))?;
+            .map_err(|e| self.rollback_shared(cp, e))?;
         info!(self.logger, "Consume fascia completed");
         Ok(())
     }
@@ -314,10 +310,9 @@ impl Wallet {
         witness_id: RgbTxid,
         witness_ord: WitnessOrd,
     ) -> Result<(), Error> {
-        let cp = self.shared_checkpoint("upsert_witness");
-        self.rgb_runtime()?
-            .upsert_witness(witness_id, witness_ord)?;
-        self.flush().await.inspect_err(|_| self.rollback_shared(cp))
+        let cp = self.shared_checkpoint("upsert_witness")?;
+        self.rgb_runtime().upsert_witness(witness_id, witness_ord)?;
+        self.flush().await.map_err(|e| self.rollback_shared(cp, e))
     }
 
     /// Return whether the RGB asset with the provided ID is known to the wallet.
@@ -562,10 +557,9 @@ impl Wallet {
         {
             return Ok(());
         }
-        let cp = self.shared_checkpoint("create_consignments");
+        let cp = self.shared_checkpoint("create_consignments")?;
         if let Err(e) = self._build_send_consignments(&txid, None).await {
-            self.rollback_shared(cp);
-            return Err(e);
+            return Err(self.rollback_shared(cp, e));
         }
         self.flush().await?;
         info!(self.logger, "Create consignments completed");
@@ -585,7 +579,7 @@ impl Wallet {
         online: Online,
         signed_psbt: String,
     ) -> Result<OperationResult, Error> {
-        let cp = self.checkpoint("send_end_db_update_only");
+        let cp = self.checkpoint("send_end_db_update_only")?;
         let res = self._send_end_db_update_only(online, signed_psbt).await;
         self.commit(cp, res, |_| false).await
     }
@@ -625,7 +619,7 @@ impl Wallet {
             .prefetch_witness_updates(after_height, &force_witnesses)
             .await?;
         let update_res =
-            self.rgb_runtime()?
+            self.rgb_runtime()
                 .update_witnesses(&resolver, after_height, force_witnesses)?;
         self.flush().await?;
 
@@ -674,8 +668,8 @@ mod tests {
 
     #[test]
     fn list_asset_media_lists_db_media() {
-        use crate::database::memory_db::{ActiveValue, DbAssetActMod, DbMediaActMod};
-        use crate::wallet::offline::test_wallet::make_test_wallet;
+        use crate::database::{ActiveValue, DbAssetActMod, DbMediaActMod};
+        use crate::wallet::offline::test_wallet::{asset_row, make_test_wallet};
 
         let wallet = make_test_wallet();
         let asset_id = |b: u8| ContractId::copy_from_slice([b; 32]).unwrap().to_string();
@@ -684,14 +678,7 @@ mod tests {
             Err(Error::AssetNotFound { .. })
         ));
 
-        wallet
-            .database
-            .set_asset(DbAssetActMod {
-                id: ActiveValue::Set(asset_id(8)),
-                schema: ActiveValue::Set(AssetSchema::Nia),
-                ..Default::default()
-            })
-            .unwrap();
+        wallet.database.set_asset(asset_row(&asset_id(8))).unwrap();
         assert!(wallet.list_asset_media(asset_id(8)).unwrap().is_empty());
 
         let digest = hex::encode(sha256_digest(b"media"));
@@ -706,10 +693,9 @@ mod tests {
         wallet
             .database
             .set_asset(DbAssetActMod {
-                id: ActiveValue::Set(asset_id(9)),
                 schema: ActiveValue::Set(AssetSchema::Ifa),
                 media_idx: ActiveValue::Set(Some(media_idx)),
-                ..Default::default()
+                ..asset_row(&asset_id(9))
             })
             .unwrap();
         let media = Media {

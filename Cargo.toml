@@ -13,7 +13,7 @@ license = "MIT"
 description = "RGB wallet library (WASM-only)"
 
 [workspace]
-members = [".", "bindings/wasm"]
+members = [".", "bindings/wasm", "migration", "migration/shim"]
 
 [dependencies]
 base64 = { version = "0.23.1", default-features = false, features = [
@@ -103,6 +103,20 @@ rgb-strict-encoding = { version = "1.0.7", default-features = false, features = 
 ] }
 rgb-strict-types = { version = "1.0.7", default-features = false }
 
+[dependencies.sea-orm]
+package = "sea-orm-sync"
+version = "2.0.4"
+default-features = false
+features = ["sync", "macros", "rusqlite", "with-json"]
+
+[dependencies.rusqlite]
+version = "0.38"
+default-features = false
+features = ["serialize", "backup"]
+
+[dependencies.rgb-lib-migration]
+path = "migration"
+
 [features]
 default = ["esplora"]
 esplora = [
@@ -110,6 +124,9 @@ esplora = [
     "reqwest",
 ]
 camel_case = []
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rusqlite = { version = "0.38", default-features = false, features = ["bundled"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }

@@ -837,7 +837,6 @@ async fn link_right_moves_with_spent_utxo() {
         let contract_id = ContractId::from_str(asset_id).unwrap();
         wallet
             .rgb_runtime()
-            .unwrap()
             .contract_assignments_for(contract_id, unspents)
             .unwrap()
             .into_iter()
